@@ -27,6 +27,9 @@ jobs:
             cd ~/shl_app
             sudo docker compose up -d --build backend
 
+            # 执行数据库迁移，确保最新表结构与约束生效
+            sudo docker compose exec -T backend alembic upgrade head
+
             # 清理被替换下来的旧镜像，以及 7 天前的构建缓存，防止磁盘被占满
             sudo docker image prune -f
             sudo docker builder prune -f --filter "until=168h"

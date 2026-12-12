@@ -18,6 +18,9 @@ def _replace_version_constraint(allowed_sql: str):
         with op.batch_alter_table("homepage_config", recreate="always") as batch_op:
             batch_op.drop_constraint("ck_homepage_version", type_="check")
             batch_op.create_check_constraint("ck_homepage_version", allowed_sql)
+    elif bind.dialect.name == "postgresql":
+        op.execute(sa.text("ALTER TABLE homepage_config DROP CONSTRAINT IF EXISTS ck_homepage_version"))
+        op.create_check_constraint("ck_homepage_version", "homepage_config", allowed_sql)
     else:
         op.drop_constraint("ck_homepage_version", "homepage_config", type_="check")
         op.create_check_constraint("ck_homepage_version", "homepage_config", allowed_sql)

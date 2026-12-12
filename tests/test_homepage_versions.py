@@ -120,6 +120,9 @@ class HomepageVersionsTest(unittest.TestCase):
             with Operations.context(MigrationContext.configure(connection)):
                 load_migration("c4e9f1a2b830_add_homepage_v3.py").downgrade()
             self.assertEqual(connection.scalar(text("SELECT active_version FROM homepage_config WHERE id = 1")), 1)
+        response = self.publish(3, 1)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("数据库迁移", response.json()["detail"])
 
     def test_migration_reverts_only_its_own_table(self):
         with self.engine.begin() as connection:
