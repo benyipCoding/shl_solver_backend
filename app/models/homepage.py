@@ -7,7 +7,7 @@ class HomepageConfig(Base):
     __tablename__ = "homepage_config"
     __table_args__ = (
         CheckConstraint("id = 1", name="ck_homepage_singleton"),
-        CheckConstraint("active_version IN (1, 2)", name="ck_homepage_version"),
+        CheckConstraint("active_version IN (1, 2, 3)", name="ck_homepage_version"),
     )
 
     id = Column(Integer, primary_key=True)

@@ -31,9 +31,9 @@ class AsyncSessionAdapter:
         self.session.rollback()
 
 
-def load_migration():
-    path = Path(__file__).parents[1] / "alembic/versions/b1c8d4e6f209_add_homepage_versions.py"
-    spec = importlib.util.spec_from_file_location("homepage_migration", path)
+def load_migration(filename="b1c8d4e6f209_add_homepage_versions.py"):
+    path = Path(__file__).parents[1] / "alembic/versions" / filename
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
     return migration
@@ -47,6 +47,7 @@ class HomepageVersionsTest(unittest.TestCase):
             connection.execute(text('INSERT INTO "user" (id) VALUES (1)'))
             with Operations.context(MigrationContext.configure(connection)):
                 load_migration().upgrade()
+                load_migration("c4e9f1a2b830_add_homepage_v3.py").upgrade()
         self.app = FastAPI()
         self.app.include_router(router)
 
@@ -92,6 +93,10 @@ class HomepageVersionsTest(unittest.TestCase):
         self.assertEqual(config["revision"], 1)
         self.assertEqual(config["updated_by"], 1)
         self.assertTrue(config["updated_at"])
+        self.assertEqual(self.publish(3, config["revision"]).status_code, 200)
+        self.assertEqual(self.client.get("/site/homepage").json()["data"]["active_version"], 3)
+        config = self.client.get("/admin/homepage", headers=self.admin).json()["data"]
+        self.assertEqual(config["revision"], 2)
         self.assertEqual(self.publish(1, config["revision"]).status_code, 200)
         self.assertEqual(self.client.get("/site/homepage").json()["data"]["active_version"], 1)
 
@@ -101,18 +106,26 @@ class HomepageVersionsTest(unittest.TestCase):
         self.assertEqual(self.client.get("/site/homepage").json()["data"]["active_version"], 2)
 
     def test_unknown_and_coerced_versions_are_rejected(self):
-        for version in [0, 3, -1, "2", True, 2.0, None]:
+        for version in [0, 4, -1, "2", "3", True, 2.0, 3.0, None]:
             with self.subTest(version=version):
                 self.assertEqual(self.publish(version).status_code, 422)
         for revision in [-1, "0", True, 0.5]:
             with self.subTest(revision=revision):
-                self.assertEqual(self.publish(2, revision).status_code, 422)
+                self.assertEqual(self.publish(3, revision).status_code, 422)
         self.assertEqual(self.client.get("/site/homepage").json()["data"]["active_version"], 1)
+
+    def test_v3_migration_downgrade_falls_back_to_v1(self):
+        self.assertEqual(self.publish(3).status_code, 200)
+        with self.engine.begin() as connection:
+            with Operations.context(MigrationContext.configure(connection)):
+                load_migration("c4e9f1a2b830_add_homepage_v3.py").downgrade()
+            self.assertEqual(connection.scalar(text("SELECT active_version FROM homepage_config WHERE id = 1")), 1)
 
     def test_migration_reverts_only_its_own_table(self):
         with self.engine.begin() as connection:
             self.assertIn("homepage_config", inspect(connection).get_table_names())
             with Operations.context(MigrationContext.configure(connection)):
+                load_migration("c4e9f1a2b830_add_homepage_v3.py").downgrade()
                 load_migration().downgrade()
             self.assertNotIn("homepage_config", inspect(connection).get_table_names())
             self.assertEqual(connection.scalar(text('SELECT COUNT(*) FROM "user"')), 1)

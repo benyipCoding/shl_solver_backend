@@ -20,7 +20,10 @@ from app.models.market_data import (
     MarketOHLCVBar,
 )
 from app.services.fxcm_market_sync.constants import PROVIDER
-from app.services.fxcm_market_sync.intervals import interval_delta, normalize_sync_interval
+from app.services.fxcm_market_sync.intervals import (
+    interval_delta,
+    normalize_sync_interval,
+)
 from app.services.fxcm_market_sync.utils import (
     normalize_symbol,
     parse_request_payload_datetime,
@@ -35,7 +38,7 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 # 连续多少次断连且期间没有任何批次提交成功，才放弃当前序列。
-_SERIES_SYNC_ATTEMPTS = 3
+_SERIES_SYNC_ATTEMPTS = 50
 
 # 沿唯一索引 (instrument_id, interval, price_type, bar_time) 跳跃扫描列出所有序列；
 # 直接 SELECT DISTINCT 在千万行级别要全表扫描数分钟。
@@ -185,6 +188,7 @@ def _is_retryable_disconnect(exc: DBAPIError) -> bool:
     """SSL 断开 / 超时等连接级错误可重连重试；约束冲突等业务错误直接抛出。"""
     return bool(exc.connection_invalidated) or isinstance(exc, OperationalError)
 
+
 _REPLICA_TABLES = (
     "market_instrument",
     "market_instrument_alias",
@@ -270,7 +274,9 @@ class MarketDataReplicaService:
         overlap_bars: int = 2,
     ) -> None:
         self._source_engine = create_engine(source_database_url, future=True)
-        self._target_engine = create_engine(target_database_url, future=True, pool_pre_ping=True)
+        self._target_engine = create_engine(
+            target_database_url, future=True, pool_pre_ping=True
+        )
         self._source_session_factory = sessionmaker(
             bind=self._source_engine, expire_on_commit=False
         )
@@ -312,12 +318,15 @@ class MarketDataReplicaService:
         try:
             with self._source_session() as source:
                 # 固定本轮上界，每条失败记录只尝试一次；新修复留给下次命令。
-                upper_id = source.scalar(
-                    select(func.max(MarketRepairOutbox.id)).where(
-                        MarketRepairOutbox.provider == PROVIDER,
-                        MarketRepairOutbox.synced_at.is_(None),
+                upper_id = (
+                    source.scalar(
+                        select(func.max(MarketRepairOutbox.id)).where(
+                            MarketRepairOutbox.provider == PROVIDER,
+                            MarketRepairOutbox.synced_at.is_(None),
+                        )
                     )
-                ) or 0
+                    or 0
+                )
             last_id = 0
             while last_id < upper_id:
                 with self._source_session() as source:
@@ -352,7 +361,9 @@ class MarketDataReplicaService:
                         source.commit()
                         result.repair_jobs_failed += 1
                         result.errors.append(f"repair job {job.id}: {job.last_error}")
-                        logger.exception("Repair replica job %s failed; retained for retry", job.id)
+                        logger.exception(
+                            "Repair replica job %s failed; retained for retry", job.id
+                        )
                     else:
                         job.synced_at = _utc_now()
                         job.last_error = None
@@ -364,7 +375,9 @@ class MarketDataReplicaService:
                         result.bars_deleted += deleted
                         logger.info("Repair replica job %s synced", job.id)
             with self._source_session() as source:
-                result.repair_jobs_pending = self._repair_queue_counts(source)["pending"]
+                result.repair_jobs_pending = self._repair_queue_counts(source)[
+                    "pending"
+                ]
         except Exception as exc:
             logger.exception("Market repair outbox processing failed")
             result.errors.append(f"{type(exc).__name__}: {exc}")
@@ -542,7 +555,12 @@ class MarketDataReplicaService:
             }
             groups = source.execute(_LIST_BAR_SERIES_SQL, {"provider": PROVIDER}).all()
             mapped = [
-                (int(source_instrument_id), id_map[int(source_instrument_id)], interval, price_type)
+                (
+                    int(source_instrument_id),
+                    id_map[int(source_instrument_id)],
+                    interval,
+                    price_type,
+                )
                 for source_instrument_id, interval, price_type in groups
                 if int(source_instrument_id) in id_map
             ]
@@ -554,7 +572,10 @@ class MarketDataReplicaService:
             )
             watermarks = self._retry_disconnects(
                 lambda _attempt: self._read_remote_watermarks_bulk(
-                    [(target_id, interval, price_type) for _, target_id, interval, price_type in mapped]
+                    [
+                        (target_id, interval, price_type)
+                        for _, target_id, interval, price_type in mapped
+                    ]
                 ),
                 describe="remote watermarks",
             )
@@ -563,9 +584,12 @@ class MarketDataReplicaService:
                 _format_duration(time.monotonic() - started_at),
             )
 
-            for index, (source_instrument_id, target_instrument_id, interval, price_type) in enumerate(
-                mapped, start=1
-            ):
+            for index, (
+                source_instrument_id,
+                target_instrument_id,
+                interval,
+                price_type,
+            ) in enumerate(mapped, start=1):
                 if index % _PLAN_LOG_EVERY == 0:
                     logger.info("Planning: counted %s/%s series", index, len(mapped))
                 remote_min, remote_max = watermarks.get(
@@ -577,13 +601,17 @@ class MarketDataReplicaService:
                             select(func.count())
                             .select_from(MarketOHLCVBar)
                             .where(
-                                *self._series_filter(source_instrument_id, interval, price_type),
+                                *self._series_filter(
+                                    source_instrument_id, interval, price_type
+                                ),
                                 *conditions,
                             )
                         )
                         or 0
                     )
-                    for _, conditions, _ in self._pending_ranges(interval, remote_min, remote_max)
+                    for _, conditions, _ in self._pending_ranges(
+                        interval, remote_min, remote_max
+                    )
                 )
                 if pending == 0:
                     continue
@@ -591,7 +619,9 @@ class MarketDataReplicaService:
                     _BarSeries(
                         source_instrument_id=source_instrument_id,
                         target_instrument_id=target_instrument_id,
-                        symbol=symbols.get(source_instrument_id, str(source_instrument_id)),
+                        symbol=symbols.get(
+                            source_instrument_id, str(source_instrument_id)
+                        ),
                         interval=interval,
                         price_type=price_type,
                         remote_min_bar_time=remote_min,
@@ -619,7 +649,9 @@ class MarketDataReplicaService:
             rows = target.execute(
                 _REMOTE_WATERMARKS_SQL,
                 {
-                    "instrument_ids": [int(instrument_id) for instrument_id, _, _ in series],
+                    "instrument_ids": [
+                        int(instrument_id) for instrument_id, _, _ in series
+                    ],
                     "intervals": [interval for _, interval, _ in series],
                     "price_types": [price_type for _, _, price_type in series],
                 },
@@ -656,7 +688,11 @@ class MarketDataReplicaService:
                 logger.warning(
                     "Database connection lost while syncing %s (%s); retrying in %ss (attempt %s/%s)",
                     describe,
-                    type(exc.orig).__name__ if exc.orig is not None else type(exc).__name__,
+                    (
+                        type(exc.orig).__name__
+                        if exc.orig is not None
+                        else type(exc).__name__
+                    ),
                     delay,
                     failures + 1,
                     _SERIES_SYNC_ATTEMPTS,
@@ -668,13 +704,18 @@ class MarketDataReplicaService:
     ) -> tuple[datetime | None, datetime | None]:
         with self._target_session() as target:
             remote_min_bar_time, remote_max_bar_time = target.execute(
-                select(func.min(MarketOHLCVBar.bar_time), func.max(MarketOHLCVBar.bar_time))
-                .where(*self._series_filter(target_instrument_id, interval, price_type))
+                select(
+                    func.min(MarketOHLCVBar.bar_time), func.max(MarketOHLCVBar.bar_time)
+                ).where(
+                    *self._series_filter(target_instrument_id, interval, price_type)
+                )
             ).one()
         return remote_min_bar_time, remote_max_bar_time
 
     @staticmethod
-    def _series_filter(instrument_id: int, interval: str, price_type: str) -> tuple[Any, ...]:
+    def _series_filter(
+        instrument_id: int, interval: str, price_type: str
+    ) -> tuple[Any, ...]:
         return (
             MarketOHLCVBar.instrument_id == instrument_id,
             MarketOHLCVBar.interval == interval,
@@ -692,7 +733,11 @@ class MarketDataReplicaService:
             return [("full", [], False)]
         overlap = interval_delta(interval) * max(1, self._overlap_bars)
         return [
-            ("newer", [MarketOHLCVBar.bar_time >= remote_max_bar_time - overlap], False),
+            (
+                "newer",
+                [MarketOHLCVBar.bar_time >= remote_max_bar_time - overlap],
+                False,
+            ),
             ("older", [MarketOHLCVBar.bar_time < remote_min_bar_time], True),
         ]
 
@@ -704,7 +749,10 @@ class MarketDataReplicaService:
         reuse_planned_watermarks: bool,
     ) -> None:
         if reuse_planned_watermarks:
-            remote_min, remote_max = series.remote_min_bar_time, series.remote_max_bar_time
+            remote_min, remote_max = (
+                series.remote_min_bar_time,
+                series.remote_max_bar_time,
+            )
         else:
             remote_min, remote_max = self._read_remote_watermarks(
                 series.target_instrument_id, series.interval, series.price_type
@@ -735,11 +783,17 @@ class MarketDataReplicaService:
         progress: _BarSyncProgress,
     ) -> None:
         """按 bar_time 分页读取本地 K 线并 upsert 到远程，每页单独提交。"""
-        order = MarketOHLCVBar.bar_time.desc() if descending else MarketOHLCVBar.bar_time.asc()
+        order = (
+            MarketOHLCVBar.bar_time.desc()
+            if descending
+            else MarketOHLCVBar.bar_time.asc()
+        )
         last_bar_time: datetime | None = None
         while True:
             page_stmt = select(MarketOHLCVBar).where(
-                *self._series_filter(series.source_instrument_id, series.interval, series.price_type),
+                *self._series_filter(
+                    series.source_instrument_id, series.interval, series.price_type
+                ),
                 *conditions,
             )
             if last_bar_time is not None:
@@ -748,7 +802,9 @@ class MarketDataReplicaService:
                     if descending
                     else MarketOHLCVBar.bar_time > last_bar_time
                 )
-            rows = source.scalars(page_stmt.order_by(order).limit(self._batch_size)).all()
+            rows = source.scalars(
+                page_stmt.order_by(order).limit(self._batch_size)
+            ).all()
             if not rows:
                 return
 
@@ -859,9 +915,7 @@ class MarketDataReplicaService:
                 .order_by(MarketOHLCVBar.bar_time.asc())
             ).all()
             if not local_rows:
-                raise ValueError(
-                    "Local range has no bars; refuse to wipe remote data"
-                )
+                raise ValueError("Local range has no bars; refuse to wipe remote data")
 
             upserted = 0
             local_times = {_as_utc(row.bar_time) for row in local_rows}
@@ -889,7 +943,9 @@ class MarketDataReplicaService:
                     )
                 ).all()
             }
-            stale_times = [bar_time for bar_time in remote_times if bar_time not in local_times]
+            stale_times = [
+                bar_time for bar_time in remote_times if bar_time not in local_times
+            ]
             deleted = 0
             for offset in range(0, len(stale_times), self._batch_size):
                 chunk = stale_times[offset : offset + self._batch_size]
