@@ -1,0 +1,211 @@
+"""Pydantic schemas for Superadmin CMS Karat Mock Interview Analytics & Session Inspector."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+from app.schemas.admin import PaginationMeta
+
+
+class KaratFunnelStep(BaseModel):
+    key: str
+    label: str
+    count: int
+    rate: float  # percentage 0..100 relative to total_sessions
+
+
+class KaratDomainStat(BaseModel):
+    domain: str
+    sessions: int
+    completed: int
+    completion_rate: float
+    avg_score: Optional[float] = None
+    avg_hints: float = 0.0
+
+
+class KaratBreakdownBucket(BaseModel):
+    key: str
+    label: str
+    count: int
+    percentage: float
+
+
+class KaratDailyPoint(BaseModel):
+    date: str  # YYYY-MM-DD
+    started: int
+    completed: int
+    avg_score: Optional[float] = None
+
+
+class KaratTopLearnerItem(BaseModel):
+    user_id: int
+    username: str
+    email: str
+    total_sessions: int
+    completed_sessions: int
+    best_score: Optional[float] = None
+    latest_score: Optional[float] = None
+    score_lift: Optional[float] = None
+    zh_sessions: int = 0
+    en_sessions: int = 0
+    debrief_questions: int = 0
+    last_active_at: Optional[datetime] = None
+
+
+class KaratRecentCoachQuestionItem(BaseModel):
+    session_uid: str
+    username: str
+    domain: str
+    question_title: str
+    question: str
+    created_at: Optional[str] = None
+
+
+class KaratAdminOverviewResponse(BaseModel):
+    days: Optional[int] = None
+    # Core North-Star KPIs
+    total_sessions: int = 0
+    unique_users: int = 0
+    completed_sessions: int = 0
+    active_sessions: int = 0
+    abandoned_sessions: int = 0
+    stalled_sessions: int = 0
+    completion_rate: float = 0.0
+    avg_score: Optional[float] = None
+    pass_rate: float = 0.0  # Fast Track + Invite to Next Round among evaluated
+    redo_sessions: int = 0
+    redo_rate: float = 0.0
+    redo_avg_delta: Optional[float] = None
+    avg_latency_ms: Optional[int] = None
+    p95_latency_ms: Optional[int] = None
+    debrief_adopted_sessions: int = 0
+    debrief_adoption_rate: float = 0.0
+    debrief_chat_messages_total: int = 0
+    total_tokens: int = 0
+    avg_tokens_per_session: int = 0
+    # Friction & Reliability Signals
+    failed_eval_tasks: int = 0
+    failed_gen_tasks: int = 0
+    high_hint_sessions: int = 0
+    high_latency_sessions: int = 0
+    zero_code_run_coding_sessions: int = 0
+    # Analytics Breakdowns
+    funnel: list[KaratFunnelStep] = Field(default_factory=list)
+    dimension_averages: dict[str, float] = Field(default_factory=dict)
+    domain_stats: list[KaratDomainStat] = Field(default_factory=list)
+    recommendation_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
+    interview_language_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
+    mode_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
+    programming_language_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
+    daily_trend: list[KaratDailyPoint] = Field(default_factory=list)
+    top_learners: list[KaratTopLearnerItem] = Field(default_factory=list)
+    recent_coach_questions: list[KaratRecentCoachQuestionItem] = Field(default_factory=list)
+
+
+class KaratAdminSessionItem(BaseModel):
+    session_uid: str
+    user_id: int
+    username: str
+    email: str
+    question_set_id: int
+    question_title: str
+    domain: str
+    level: str
+    template_type: str
+    interview_language: str
+    mode: str
+    language: str
+    phase: str
+    unlocked_part: int
+    hint_count: int
+    total_tokens: int
+    turn_count: int
+    code_run_count: int
+    avg_latency_ms: Optional[int] = None
+    max_latency_ms: Optional[int] = None
+    duration_used_seconds: int = 0
+    karat_recommendation: Optional[str] = None
+    overall_score: Optional[float] = None
+    debrief_question_count: int = 0
+    is_redo: bool = False
+    parent_session_uid: Optional[str] = None
+    eval_task_status: Optional[str] = None
+    eval_task_error: Optional[str] = None
+    is_stalled: bool = False
+    friction_flags: list[str] = Field(default_factory=list)
+    interviewer_model_key: str
+    evaluator_model_key: str
+    created_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+
+
+class KaratAdminSessionListResponse(BaseModel):
+    items: list[KaratAdminSessionItem]
+    pagination: PaginationMeta
+
+
+class KaratAdminTranscriptTurn(BaseModel):
+    seq: int
+    role: str
+    phase: str
+    text: str
+    hint_level: int = 0
+    elapsed_seconds: int = 0
+    latency_ms: int = 0
+    token_count: int = 0
+    ctrl_action: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+class KaratAdminCodeSnapshot(BaseModel):
+    id: int
+    part_number: int
+    language: str
+    trigger_type: str
+    code: str
+    stdout: str = ""
+    stderr: str = ""
+    passed_tests: int = 0
+    total_tests: int = 0
+    runtime_ms: int = 0
+    elapsed_seconds: int = 0
+    created_at: Optional[datetime] = None
+
+
+class KaratAdminSessionDetailResponse(BaseModel):
+    session: KaratAdminSessionItem
+    accent: str
+    speech_rate: str
+    duration_seconds: int
+    latest_code_by_part: dict[str, str] = Field(default_factory=dict)
+    evaluation: Optional[dict[str, Any]] = None
+    parent_comparison: Optional[dict[str, Any]] = None
+    transcript: list[KaratAdminTranscriptTurn] = Field(default_factory=list)
+    code_snapshots: list[KaratAdminCodeSnapshot] = Field(default_factory=list)
+
+
+class KaratAdminQuestionSetItem(BaseModel):
+    id: int
+    slug: str
+    title: str
+    title_zh: str = ""
+    domain: str
+    level: str
+    template_type: str
+    is_seeded: bool
+    verification_status: str
+    supported_languages: list[str] = Field(default_factory=list)
+    creator_username: Optional[str] = None
+    sessions_count: int = 0
+    completed_count: int = 0
+    completion_rate: float = 0.0
+    avg_score: Optional[float] = None
+    avg_hints: Optional[float] = None
+    avg_unlocked_part: Optional[float] = None
+    created_at: Optional[datetime] = None
+
+
+class KaratAdminQuestionSetUpdateRequest(BaseModel):
+    verification_status: Literal["verified", "disabled"]

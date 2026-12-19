@@ -25,8 +25,16 @@ from app.schemas.admin import (
     AdminWalletDeductRequest,
     AdminWalletDeductResponse,
 )
+from app.schemas.karat_admin import (
+    KaratAdminOverviewResponse,
+    KaratAdminQuestionSetItem,
+    KaratAdminQuestionSetUpdateRequest,
+    KaratAdminSessionDetailResponse,
+    KaratAdminSessionListResponse,
+)
 from app.schemas.response import APIResponse
 from app.services.admin import admin_service
+from app.services.karat.admin_analytics import karat_admin_analytics_service
 from app.services.wallet_service import wallet_service
 from app.services.fxcm_market_sync import (
     fxcm_market_sync_scheduler,
@@ -307,3 +315,108 @@ async def trigger_market_data_sync(
     return APIResponse(
         data=AdminFXCMMarketSyncTriggerResponse.model_validate(result.to_dict())
     )
+
+
+# ============================================================
+# Karat Mock Interview CMS Analytics & Session Inspector
+# ============================================================
+
+
+@router.get(
+    "/karat/overview",
+    response_model=APIResponse[KaratAdminOverviewResponse],
+    summary="获取 Karat 模拟考全景运营洞察与体验诊断",
+)
+async def get_admin_karat_overview(
+    days: Optional[int] = Query(
+        None, ge=1, le=365, description="统计时间窗口（天），不传为全部历史"
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await karat_admin_analytics_service.get_overview(db=db, days=days)
+    return APIResponse(data=data)
+
+
+@router.get(
+    "/karat/sessions",
+    response_model=APIResponse[KaratAdminSessionListResponse],
+    summary="分页查询 Karat 模拟考场次明细与异常标记",
+)
+async def list_admin_karat_sessions(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    keyword: Optional[str] = Query(None),
+    domain: Optional[str] = Query(None),
+    interview_language: Optional[str] = Query(None),
+    mode: Optional[str] = Query(None),
+    phase: Optional[str] = Query(None),
+    recommendation: Optional[str] = Query(None),
+    anomaly_only: bool = Query(False),
+    days: Optional[int] = Query(None, ge=1, le=365),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await karat_admin_analytics_service.list_sessions(
+        db=db,
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        domain=domain,
+        interview_language=interview_language,
+        mode=mode,
+        phase=phase,
+        recommendation=recommendation,
+        anomaly_only=anomaly_only,
+        days=days,
+    )
+    return APIResponse(data=data)
+
+
+@router.get(
+    "/karat/sessions/{session_uid}",
+    response_model=APIResponse[KaratAdminSessionDetailResponse],
+    summary="获取单场 Karat 模拟考全景回放详情（逐字稿/延迟/代码快照/复盘私教）",
+)
+async def get_admin_karat_session_detail(
+    session_uid: str,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await karat_admin_analytics_service.get_session_detail(
+            db=db, session_uid=session_uid
+        )
+        return APIResponse(data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+
+
+@router.get(
+    "/karat/question-sets",
+    response_model=APIResponse[list[KaratAdminQuestionSetItem]],
+    summary="获取 Karat 题库健康度与使用指标",
+)
+async def list_admin_karat_question_sets(
+    db: AsyncSession = Depends(get_db),
+):
+    data = await karat_admin_analytics_service.list_question_sets(db=db)
+    return APIResponse(data=data)
+
+
+@router.patch(
+    "/karat/question-sets/{question_set_id}",
+    response_model=APIResponse[KaratAdminQuestionSetItem],
+    summary="启用或禁用 Karat 题组",
+)
+async def update_admin_karat_question_set(
+    question_set_id: int,
+    payload: KaratAdminQuestionSetUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await karat_admin_analytics_service.update_question_set_status(
+            db=db,
+            question_set_id=question_set_id,
+            verification_status=payload.verification_status,
+        )
+        return APIResponse(message="题组状态已更新", data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))

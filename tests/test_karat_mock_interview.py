@@ -46,6 +46,7 @@ from app.services.karat.seed_questions import (
     ensure_seed_question_sets,
     get_all_seed_question_sets,
 )
+from app.services.karat.stt import sanitize_stt_transcript
 
 
 class AsyncSessionAdapter:
@@ -144,6 +145,24 @@ class KaratParserAndCalibrationTest(unittest.TestCase):
             hint_count=4,
         )
         self.assertEqual(rec2, "Invite to Next Round")
+
+    def test_sanitize_stt_transcript_filters_title_echo_and_silence_hallucinations(self):
+        self.assertEqual(
+            sanitize_stt_transcript(
+                "Badge Access & Security Audit Log Analyzer",
+                context_hint="Badge Access & Security Audit Log Analyzer (backend, python)",
+            ),
+            "",
+        )
+        self.assertEqual(sanitize_stt_transcript("Thank you for watching."), "")
+        self.assertEqual(sanitize_stt_transcript("谢谢观看。"), "")
+        self.assertEqual(
+            sanitize_stt_transcript(
+                "我会用两个字典统计 enter 和 exit。",
+                context_hint="Badge Access & Security Audit Log Analyzer (backend, python)",
+            ),
+            "我会用两个字典统计 enter 和 exit。",
+        )
 
     def test_all_seed_blueprints_validate_cleanly(self):
         all_seeds = get_all_seed_question_sets()

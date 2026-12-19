@@ -1098,9 +1098,21 @@ class KaratOrchestratorService:
                     "请简短引导对方观察失败用例，说说可能是哪个边界条件没处理好。"
                 )
             if et == "SILENCE_NUDGE":
+                cur_part = KaratOrchestratorService._find_part(bp, session.unlocked_part)
+                starter = (
+                    (cur_part.starter_code or {}).get(session.language, "").strip()
+                    if cur_part
+                    else ""
+                )
+                cur_code = (payload.code or "").strip()
+                if not cur_code or cur_code == starter:
+                    return (
+                        "[系统事件: SILENCE_NUDGE] 候选人已经安静了约 2 分钟且右侧代码尚未动笔。"
+                        "请温和简短地询问对方看题是否有需要澄清的地方；如果思路已经聊过了，请明确提醒对方“现在可以直接在右侧编辑器开始写代码，写完点运行样例测试就行”。"
+                    )
                 return (
                     "[系统事件: SILENCE_NUDGE] 候选人已经安静写代码约 2 分钟了。"
-                    "请结合你看到的当前代码，礼貌温和地请对方边写边说说此刻的思路。"
+                    "请结合你看到的当前已写代码，礼貌简短地问一句目前进展顺利吗，不打乱对方思路。"
                 )
             if et == "TIME_CHECKPOINT":
                 return (
@@ -1146,9 +1158,21 @@ class KaratOrchestratorService:
                 f"and passed {payload.passed_tests}/{payload.total_tests}. Briefly ask them to inspect the failing test case and explain what edge case might be off."
             )
         if et == "SILENCE_NUDGE":
+            cur_part = KaratOrchestratorService._find_part(bp, session.unlocked_part)
+            starter = (
+                (cur_part.starter_code or {}).get(session.language, "").strip()
+                if cur_part
+                else ""
+            )
+            cur_code = (payload.code or "").strip()
+            if not cur_code or cur_code == starter:
+                return (
+                    "[SYSTEM EVENT: SILENCE_NUDGE] The candidate has been quiet for about 2 minutes and hasn't typed code yet. "
+                    "Briefly and warmly ask if they have any questions about the prompt, or remind them they can go ahead and start coding in the right-hand editor whenever ready."
+                )
             return (
                 "[SYSTEM EVENT: SILENCE_NUDGE] The candidate has been quietly coding for about 2 minutes. "
-                "Politely ask a brief, encouraging think-aloud check-in question referencing what you see in their current code."
+                "Politely ask a brief, encouraging check-in question referencing what you see in their current code."
             )
         if et == "TIME_CHECKPOINT":
             return (
