@@ -1,0 +1,52 @@
+# Production / Local Docker Compose for Karat Mock Interview services.
+# Self-contained multi-language sandbox (Python, Node.js, TypeScript, Java, Go)
+# implementing Piston v2 API (/api/v2/runtimes, /api/v2/execute) with zero
+# dependency on ghcr.io or GitHub Releases downloads.
+#
+# Usage:
+#   docker compose -f docker-compose.karat.yml up -d --build piston
+#
+# Optional offline STT fallback:
+#   docker compose -f docker-compose.karat.yml --profile stt up -d
+
+services:
+  piston:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    image: shl-karat-sandbox:latest
+    container_name: shl-karat-piston
+    restart: unless-stopped
+    # Bind localhost only so sandbox is never exposed to the public internet.
+    ports:
+      - "127.0.0.1:2000:2000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2.0
+    tmpfs:
+      - /tmp:exec,size=512m
+    environment:
+      - SANDBOX_RUN_TIMEOUT=5000
+      - SANDBOX_COMPILE_TIMEOUT=10000
+      - SANDBOX_OUTPUT_MAX_SIZE=65536
+      - SANDBOX_MAX_CONCURRENT_JOBS=8
+
+  faster-whisper:
+    image: fedirz/faster-whisper-server:latest-cpu
+    container_name: shl-karat-faster-whisper
+    profiles: ["stt"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8001:8000"
+    environment:
+      - WHISPER__MODEL=Systran/faster-whisper-small.en
+      - WHISPER__INFERENCE_DEVICE=cpu
+    volumes:
+      - whisper_cache:/root/.cache/huggingface
+
+volumes:
+  whisper_cache:

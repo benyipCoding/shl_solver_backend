@@ -97,6 +97,16 @@ class Settings(BaseSettings):
     posthog_api_key: str
     posthog_host: str
 
+    # Karat Mock Interview
+    karat_piston_base_url: str = "http://127.0.0.1:2000"
+    karat_piston_timeout_seconds: float = 15.0
+    karat_stt_provider: str = "openai_whisper"
+    karat_stt_model: str = "gpt-4o-transcribe"
+    karat_faster_whisper_url: str = "http://127.0.0.1:8001"
+    karat_tts_provider: str = "openai_tts"
+    karat_tts_model: str = "gpt-4o-mini-tts"
+    karat_billing_enabled: bool = False
+
     frontend_base_url: str = "http://localhost:3000"
 
     @property

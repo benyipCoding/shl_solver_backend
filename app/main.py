@@ -7,6 +7,7 @@ from app.router import (
     auth,
     captcha,
     shl_analyze,
+    karat,
     llms,
     ff14,
     ff14_v2,
@@ -65,6 +66,7 @@ api_router.include_router(auth.router)
 api_router.include_router(captcha.router)
 api_router.include_router(admin.router)
 api_router.include_router(shl_analyze.router)
+api_router.include_router(karat.router)
 api_router.include_router(llms.router)
 api_router.include_router(ff14.router)
 api_router.include_router(ff14_v2.router)

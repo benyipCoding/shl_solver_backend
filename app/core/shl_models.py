@@ -17,7 +17,9 @@ class SHLModelConfig:
 
 SHL_MODELS = {
     "gemini-3.8-flash": SHLModelConfig("gemini", 10, ActionType.USE_FLASH_MODEL),
+    "gemini-4-hydrogen": SHLModelConfig("gemini", 20, ActionType.USE_FLASH_MODEL),
     "gemini-4-argon": SHLModelConfig("gemini", 30, ActionType.USE_PRO_MODEL),
+    "gemini-4-neon": SHLModelConfig("gemini", 40, ActionType.USE_PRO_MODEL),
     "gemini-3-pro-preview": SHLModelConfig("gemini", 30, ActionType.USE_PRO_MODEL),
     "gemini-2.5-pro": SHLModelConfig("gemini", 30, ActionType.USE_PRO_MODEL),
     "gpt-5.6-sol": SHLModelConfig("openai", 60, ActionType.USE_OPENAI_MODEL),

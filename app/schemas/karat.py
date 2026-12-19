@@ -1,0 +1,357 @@
+"""Pydantic v2 schemas for Karat Mock Interview APIs, blueprints, and evaluation reports."""
+from datetime import datetime
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+from app.core.karat_models import (
+    KaratAccent,
+    KaratDomain,
+    KaratInterviewLanguage,
+    KaratLanguage,
+    KaratLevel,
+    KaratMode,
+    KaratSpeechRate,
+    KaratTemplateType,
+)
+
+
+# ============================================================
+# Question Blueprint Schemas
+# ============================================================
+
+
+class DiscussionQuestionBlueprint(BaseModel):
+    id: str
+    topic: str
+    topic_zh: str = ""
+    prompt_en: str
+    prompt_zh: str = ""
+    key_points: list[str] = Field(default_factory=list)
+    follow_ups: list[str] = Field(default_factory=list)
+
+
+class CodingTestCaseBlueprint(BaseModel):
+    name: str
+    mode: Literal["function", "script", "sql"] = "function"
+    # mode == "function": invoke entry_function(*args) and compare with expected
+    args: list[Any] = Field(default_factory=list)
+    expected: Any = None
+    unordered: bool = False
+    # mode == "script": language-specific snippet returning JSON-serializable result matching expected
+    script_by_language: dict[str, str] = Field(default_factory=dict)
+    # mode == "sql": optional SQL DDL+seed setup override for this test case
+    sql_setup_sql: str = ""
+
+
+class CodingPartBlueprint(BaseModel):
+    part_number: int = Field(..., ge=1, le=3)
+    title: str
+    title_zh: str = ""
+    prompt_markdown_en: str
+    prompt_markdown_zh: str = ""
+    glossary_en: dict[str, str] = Field(default_factory=dict)
+    glossary_zh: dict[str, str] = Field(default_factory=dict)
+    reading_traps: list[str] = Field(default_factory=list)
+    entry_function: dict[str, str] = Field(default_factory=dict)
+    starter_code: dict[str, str] = Field(default_factory=dict)
+    reference_solution: dict[str, str] = Field(default_factory=dict)
+    sql_setup_sql: str = ""
+    visible_tests: list[CodingTestCaseBlueprint] = Field(default_factory=list)
+    hidden_tests: list[CodingTestCaseBlueprint] = Field(default_factory=list)
+    expected_complexity: dict[str, str] = Field(default_factory=dict)
+    hint_ladder: list[str] = Field(default_factory=list)
+    hint_ladder_zh: list[str] = Field(default_factory=list)
+
+
+class KaratBlueprint(BaseModel):
+    title: str
+    title_zh: str = ""
+    domain: KaratDomain
+    level: KaratLevel
+    template_type: KaratTemplateType = "standard_60"
+    summary_en: str = ""
+    summary_zh: str = ""
+    supported_languages: list[str] = Field(default_factory=lambda: ["python", "javascript"])
+    discussion_questions: list[DiscussionQuestionBlueprint] = Field(default_factory=list)
+    coding_parts: list[CodingPartBlueprint] = Field(default_factory=list)
+
+
+# ============================================================
+# Session API Request / Response Schemas
+# ============================================================
+
+
+class CreateKaratSessionPayload(BaseModel):
+    domain: KaratDomain = "backend"
+    level: KaratLevel = "mid"
+    template_type: KaratTemplateType = "standard_60"
+    interview_language: KaratInterviewLanguage = "en"
+    mode: KaratMode = "practice"
+    accent: KaratAccent = "us"
+    speech_rate: KaratSpeechRate = "normal"
+    language: KaratLanguage = "python"
+    interviewer_model_key: Optional[str] = None
+    evaluator_model_key: Optional[str] = None
+    question_set_id: Optional[int] = None
+    redo_from_session_uid: Optional[str] = None
+
+
+class RunCodePayload(BaseModel):
+    part_number: int = Field(1, ge=1, le=3)
+    language: KaratLanguage
+    code: str
+    elapsed_seconds: int = Field(0, ge=0)
+
+
+class SubmitPartPayload(BaseModel):
+    part_number: int = Field(1, ge=1, le=3)
+    language: KaratLanguage
+    code: str
+    elapsed_seconds: int = Field(0, ge=0)
+
+
+class SaveCodeSnapshotPayload(BaseModel):
+    part_number: int = Field(1, ge=1, le=3)
+    language: KaratLanguage
+    code: str
+    elapsed_seconds: int = Field(0, ge=0)
+
+
+class SessionEventPayload(BaseModel):
+    event_type: Literal[
+        "SESSION_START",
+        "CODE_RUN_RESULT",
+        "PART_SUBMITTED",
+        "SILENCE_NUDGE",
+        "TIME_CHECKPOINT",
+        "REQUEST_HINT",
+        "ADVANCE_PHASE",
+    ]
+    code: Optional[str] = None
+    language: Optional[str] = None
+    part_number: Optional[int] = None
+    stdout: Optional[str] = None
+    stderr: Optional[str] = None
+    passed_tests: Optional[int] = None
+    total_tests: Optional[int] = None
+    elapsed_seconds: int = Field(0, ge=0)
+    note: Optional[str] = None
+
+
+class FinishSessionPayload(BaseModel):
+    latest_code_by_part: dict[str, str] = Field(default_factory=dict)
+    language: Optional[KaratLanguage] = None
+    elapsed_seconds: int = Field(0, ge=0)
+    abandoned: bool = False
+
+
+class GenerateQuestionSetPayload(BaseModel):
+    domain: KaratDomain = "backend"
+    level: KaratLevel = "mid"
+    focus_topic: Optional[str] = None
+    model_key: Optional[str] = None
+
+
+class TestCaseResultItem(BaseModel):
+    name: str
+    passed: bool
+    expected: Optional[str] = None
+    actual: Optional[str] = None
+    error: Optional[str] = None
+    runtime_ms: int = 0
+
+
+class CodeExecutionResponse(BaseModel):
+    stdout: str = ""
+    stderr: str = ""
+    exit_code: int = 0
+    runtime_ms: int = 0
+    timed_out: bool = False
+    passed_tests: int = 0
+    total_tests: int = 0
+    cases: list[TestCaseResultItem] = Field(default_factory=list)
+
+
+class PublicCodingPartView(BaseModel):
+    part_number: int
+    title: str
+    prompt_markdown_en: str
+    glossary_en: dict[str, str] = Field(default_factory=dict)
+    starter_code: dict[str, str] = Field(default_factory=dict)
+    visible_test_count: int = 0
+
+
+class TranscriptTurnItem(BaseModel):
+    seq: int
+    role: str
+    phase: str
+    text: str
+    hint_level: int = 0
+    elapsed_seconds: int = 0
+    created_at: Optional[datetime] = None
+
+
+class KaratSessionDetail(BaseModel):
+    session_uid: str
+    question_set_id: int
+    question_title: str
+    parent_session_uid: Optional[str] = None
+    domain: str
+    level: str
+    template_type: str
+    interview_language: str = "en"
+    mode: str
+    accent: str
+    speech_rate: str
+    language: str
+    supported_languages: list[str]
+    interviewer_model_key: str
+    evaluator_model_key: str
+    phase: str
+    unlocked_part: int
+    total_parts: int
+    discussion_index: int
+    total_discussions: int
+    duration_seconds: int
+    elapsed_seconds: int
+    remaining_seconds: int
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+    hint_count: int
+    eval_task_id: Optional[str] = None
+    current_discussion_prompt: Optional[str] = None
+    unlocked_parts: list[PublicCodingPartView] = Field(default_factory=list)
+    latest_code_by_part: dict[str, str] = Field(default_factory=dict)
+    transcript: list[TranscriptTurnItem] = Field(default_factory=list)
+
+
+class SpeakingUpgradeItem(BaseModel):
+    original_quote: str
+    improved_expression: str
+    reason: str
+
+
+class ReadingMissItem(BaseModel):
+    part_number: int
+    missed_constraint: str
+    impact: str
+
+
+class EnglishDiagnosticsReport(BaseModel):
+    fluency_summary: str
+    vocabulary_feedback: str
+    speaking_upgrades: list[SpeakingUpgradeItem] = Field(default_factory=list)
+    reading_misses: list[ReadingMissItem] = Field(default_factory=list)
+
+
+class FailedTestCaseItem(BaseModel):
+    name: str
+    expected: Optional[str] = None
+    actual: Optional[str] = None
+    error: Optional[str] = None
+
+
+class PartBreakdownItem(BaseModel):
+    part_number: int
+    title: str
+    status: Literal["completed", "partial", "not_attempted"]
+    visible_passed: int = 0
+    visible_total: int = 0
+    hidden_passed: int = 0
+    hidden_total: int = 0
+    prompt_markdown: str = ""
+    candidate_code: str = ""
+    reference_solution: str = ""
+    expected_complexity: dict[str, str] = Field(default_factory=dict)
+    feedback: str = ""
+    approach_walkthrough: str = ""
+    improvement_tips: list[str] = Field(default_factory=list)
+    failed_cases: list[FailedTestCaseItem] = Field(default_factory=list)
+
+
+class DiscussionReviewItem(BaseModel):
+    question_id: str
+    topic: str
+    prompt_en: str = ""
+    prompt_zh: str = ""
+    verdict: Literal["strong", "adequate", "weak", "skipped"] = "skipped"
+    candidate_answer_summary: str = ""
+    covered_points: list[str] = Field(default_factory=list)
+    missed_points: list[str] = Field(default_factory=list)
+    better_answer_zh: str = ""
+    better_answer_en: str = ""
+    coaching_tip: str = ""
+
+
+class ActionPlanItem(BaseModel):
+    priority: Literal["P0", "P1", "P2"] = "P0"
+    category: str = ""
+    title: str
+    action: str
+    karat_rule: str = ""
+
+
+class DebriefCoachingReport(BaseModel):
+    pacing_diagnosis: str = ""
+    discussion_reviews: list[DiscussionReviewItem] = Field(default_factory=list)
+    next_attempt_plan: list[ActionPlanItem] = Field(default_factory=list)
+
+
+class DebriefCoachMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: Optional[str] = None
+
+
+class DebriefChatPayload(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    focus_context: Optional[str] = None
+
+
+class DebriefSpeakPayload(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1200)
+    language: Literal["en", "zh"] = "en"
+
+
+class KaratEvaluationReport(BaseModel):
+    session_uid: str
+    question_title: str
+    domain: str
+    level: str
+    interview_language: str = "en"
+    mode: str
+    language: str
+    karat_recommendation: str
+    overall_score: float
+    dimension_scores: dict[str, float]
+    executive_summary: str
+    part_breakdown: list[PartBreakdownItem] = Field(default_factory=list)
+    hidden_test_summary: dict[str, Any] = Field(default_factory=dict)
+    english_diagnostics: EnglishDiagnosticsReport
+    debrief: DebriefCoachingReport = Field(default_factory=DebriefCoachingReport)
+    debrief_chat: list[DebriefCoachMessage] = Field(default_factory=list)
+    has_ai_debrief: bool = False
+    transcript: list[TranscriptTurnItem] = Field(default_factory=list)
+    hint_count: int = 0
+    duration_used_seconds: int = 0
+    evaluator_model: str = ""
+    parent_comparison: Optional[dict[str, Any]] = None
+    created_at: Optional[datetime] = None
+
+
+class KaratHistoryItem(BaseModel):
+    session_uid: str
+    question_title: str
+    domain: str
+    level: str
+    template_type: str
+    interview_language: str = "en"
+    mode: str
+    language: str
+    phase: str
+    hint_count: int
+    karat_recommendation: Optional[str] = None
+    overall_score: Optional[float] = None
+    parent_session_uid: Optional[str] = None
+    created_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
