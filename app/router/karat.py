@@ -215,6 +215,25 @@ async def get_karat_session(
         return APIResponse(code=403, message=str(exc))
 
 
+@router.delete("/sessions/{session_uid}", response_model=APIResponse)
+async def delete_karat_session(
+    session_uid: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Soft-delete a user's Karat session (hidden from user history & unseen dedup, retained for CMS)."""
+    user_id = request.state.user.id
+    try:
+        data = await karat_orchestrator_service.soft_delete_session(
+            db, session_uid, user_id
+        )
+        return APIResponse(message="模拟考记录已删除", data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+    except PermissionError as exc:
+        return APIResponse(code=403, message=str(exc))
+
+
 @router.post("/sessions/{session_uid}/start", response_model=APIResponse[KaratSessionDetail])
 async def start_karat_session(
     session_uid: str,

@@ -868,6 +868,65 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((code_res.code or "").startswith("def solve(x):"))
             self.assertNotIn("```", code_res.code or "")
 
+    async def test_soft_delete_hides_from_history_and_reopens_question_for_auto_pick(self):
+        detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="standard_60",
+                interview_language="zh",
+                mode="practice",
+                language="python",
+            ),
+        )
+        first_qset_id = detail.question_set_id
+
+        # Another user cannot soft-delete user 1's session
+        with self.assertRaises(PermissionError):
+            await self.orchestrator.soft_delete_session(
+                self.db, detail.session_uid, user_id=999
+            )
+
+        # Before delete: appears in user history
+        hist_before = await self.orchestrator.list_user_history(self.db, user_id=1)
+        self.assertEqual([h.session_uid for h in hist_before], [detail.session_uid])
+
+        # Soft delete
+        res = await self.orchestrator.soft_delete_session(
+            self.db, detail.session_uid, user_id=1
+        )
+        self.assertTrue(res["deleted"])
+
+        # After delete: hidden from user history & cannot be resumed directly
+        hist_after = await self.orchestrator.list_user_history(self.db, user_id=1)
+        self.assertEqual(hist_after, [])
+        with self.assertRaises(LookupError):
+            await self.orchestrator.get_session_detail(self.db, detail.session_uid, user_id=1)
+
+        # Row STILL exists in DB with deleted_at populated (preserved for CMS analytics)
+        raw_row = self.session.scalars(
+            select(KaratSession).where(KaratSession.session_uid == detail.session_uid)
+        ).first()
+        self.assertIsNotNone(raw_row)
+        self.assertIsNotNone(raw_row.deleted_at)
+
+        # Auto-pick ("自动匹配未刷套题") can pick the same question set again now!
+        next_detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="standard_60",
+                interview_language="zh",
+                mode="practice",
+                language="python",
+            ),
+        )
+        self.assertEqual(next_detail.question_set_id, first_qset_id)
+
 
 if __name__ == "__main__":
     unittest.main()

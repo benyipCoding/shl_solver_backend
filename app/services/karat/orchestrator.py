@@ -272,9 +272,11 @@ class KaratOrchestratorService:
             if qset and qset.verification_status == "verified":
                 return qset
 
-        # Find user's recently used question sets in this domain so fresh problems are prioritized
+        # Find user's recently used (non-deleted) question sets in this domain so fresh problems are prioritized
         recent_stmt = select(KaratSession.question_set_id).where(
-            KaratSession.user_id == user_id, KaratSession.domain == domain
+            KaratSession.user_id == user_id,
+            KaratSession.domain == domain,
+            KaratSession.deleted_at.is_(None),
         )
         recent_ids = set((await db.execute(recent_stmt)).scalars().all())
 
@@ -301,7 +303,10 @@ class KaratOrchestratorService:
     async def _load_session_and_qset(
         self, db: AsyncSession, session_uid: str, user_id: int
     ) -> tuple[KaratSession, KaratQuestionSet]:
-        stmt = select(KaratSession).where(KaratSession.session_uid == session_uid)
+        stmt = select(KaratSession).where(
+            KaratSession.session_uid == session_uid,
+            KaratSession.deleted_at.is_(None),
+        )
         session = (await db.execute(stmt)).scalars().first()
         if not session:
             raise LookupError("Karat session not found")
@@ -542,7 +547,10 @@ class KaratOrchestratorService:
             select(KaratSession, KaratQuestionSet.title, KaratEvaluation)
             .join(KaratQuestionSet, KaratSession.question_set_id == KaratQuestionSet.id)
             .outerjoin(KaratEvaluation, KaratEvaluation.session_id == KaratSession.id)
-            .where(KaratSession.user_id == user_id)
+            .where(
+                KaratSession.user_id == user_id,
+                KaratSession.deleted_at.is_(None),
+            )
             .order_by(desc(KaratSession.created_at))
             .limit(limit)
         )
@@ -584,6 +592,22 @@ class KaratOrchestratorService:
                 )
             )
         return items
+
+    async def soft_delete_session(
+        self, db: AsyncSession, session_uid: str, user_id: int
+    ) -> dict[str, Any]:
+        """Soft-delete a user's mock interview session so it leaves history & unseen dedup pool,
+        while preserving full records for CMS analytics and cost auditing."""
+        stmt = select(KaratSession).where(KaratSession.session_uid == session_uid)
+        session = (await db.execute(stmt)).scalars().first()
+        if not session:
+            raise LookupError("Karat session not found")
+        if session.user_id != user_id:
+            raise PermissionError("You do not have access to this Karat session")
+        if session.deleted_at is None:
+            session.deleted_at = datetime.now(timezone.utc)
+            await db.commit()
+        return {"deleted": True, "session_uid": session.session_uid}
 
     # =========================================================================
     # Real-Time SSE Voice Pipeline: STT -> Streaming LLM -> Parallel Sentence TTS
