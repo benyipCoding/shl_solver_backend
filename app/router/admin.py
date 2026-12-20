@@ -62,6 +62,9 @@ async def list_admin_users(
     is_active: Optional[bool] = Query(None, description="按账号启用状态过滤"),
     is_staff: Optional[bool] = Query(None, description="按员工账号状态过滤"),
     is_superuser: Optional[bool] = Query(None, description="按超级管理员状态过滤"),
+    can_use_karat_autopilot: Optional[bool] = Query(
+        None, description="按 Karat 直通车测试权限过滤"
+    ),
     db: AsyncSession = Depends(get_db),
 ):
     data = await admin_service.list_users(
@@ -72,6 +75,7 @@ async def list_admin_users(
         is_active=is_active,
         is_staff=is_staff,
         is_superuser=is_superuser,
+        can_use_karat_autopilot=can_use_karat_autopilot,
     )
     return APIResponse(data=data)
 
@@ -94,7 +98,7 @@ async def get_admin_user_detail(
     "/users/{user_id}",
     response_model=APIResponse[AdminUserDetail],
     summary="更新用户资料和权限",
-    description="支持修改用户名、邮箱、手机号，以及 is_active、is_staff、is_superuser 等后台管理字段。",
+    description="支持修改用户名、邮箱、手机号，以及 is_active、is_staff、is_superuser、can_use_karat_autopilot 等后台管理字段。",
 )
 async def update_admin_user(
     user_id: int,

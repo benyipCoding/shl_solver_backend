@@ -653,5 +653,221 @@ class KaratGptProviderRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json_tokens, 66)
 
 
+class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.engine = create_engine("sqlite://")
+        for tbl in (
+            User.__table__,
+            AITask.__table__,
+            KaratQuestionSet.__table__,
+            KaratSession.__table__,
+            KaratTranscriptTurn.__table__,
+            KaratCodeSnapshot.__table__,
+            KaratEvaluation.__table__,
+        ):
+            tbl.create(self.engine)
+        self.session = Session(self.engine)
+        self.session.add(User(id=1, username="admin", email="admin@example.com", password="x", is_superuser=True))
+        self.session.commit()
+        self.db = AsyncSessionAdapter(self.session)
+        await ensure_seed_question_sets(self.db)
+        self.orchestrator = KaratOrchestratorService()
+
+    async def asyncTearDown(self):
+        self.session.close()
+        self.engine.dispose()
+
+    async def test_autopilot_route_strictly_requires_permission(self):
+        from fastapi import HTTPException
+        from app.depends.jwt_guard import verify_karat_autopilot_user
+        from app.models.token_record import TokenRecord
+        from app.models.user import UserCredit, UserCreditLog
+        from app.router.karat import router as karat_router
+        from app.schemas.admin import AdminUserUpdateRequest
+        from app.services.admin import admin_service
+
+        matched = [
+            r for r in karat_router.routes
+            if getattr(r, "path", "").endswith("/sessions/{session_uid}/admin/autopilot")
+        ]
+        self.assertEqual(len(matched), 1)
+        dep_callables = [d.call for d in matched[0].dependant.dependencies]
+        self.assertIn(verify_karat_autopilot_user, dep_callables)
+
+        # 1. Ordinary user (neither superuser nor granted autopilot) -> 403
+        normal_user = SimpleNamespace(
+            id=2, is_active=True, is_superuser=False, can_use_karat_autopilot=False
+        )
+        with self.assertRaises(HTTPException) as ctx:
+            await verify_karat_autopilot_user(normal_user)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        # 2. Regular developer granted `can_use_karat_autopilot=True` -> allowed
+        qa_dev_user = SimpleNamespace(
+            id=3, is_active=True, is_superuser=False, can_use_karat_autopilot=True
+        )
+        self.assertIs(await verify_karat_autopilot_user(qa_dev_user), qa_dev_user)
+
+        # 3. Superuser always allowed even with flag False
+        admin_user = SimpleNamespace(
+            id=1, is_active=True, is_superuser=True, can_use_karat_autopilot=False
+        )
+        self.assertIs(await verify_karat_autopilot_user(admin_user), admin_user)
+
+        # 4. CMS admin_service can grant, filter, and revoke the permission
+        for tbl in (UserCredit.__table__, UserCreditLog.__table__, TokenRecord.__table__):
+            tbl.create(self.engine, checkfirst=True)
+        self.session.add(
+            User(
+                id=2,
+                username="qa_dev",
+                email="qa@example.com",
+                password="x",
+                is_superuser=False,
+                can_use_karat_autopilot=False,
+            )
+        )
+        self.session.commit()
+
+        granted = await admin_service.update_user(
+            db=self.db,
+            user_id=2,
+            payload=AdminUserUpdateRequest(can_use_karat_autopilot=True),
+            operator_user_id=1,
+        )
+        self.assertTrue(granted["can_use_karat_autopilot"])
+
+        filtered = await admin_service.list_users(
+            db=self.db, page=1, page_size=20, can_use_karat_autopilot=True
+        )
+        self.assertEqual([u["id"] for u in filtered["items"]], [2])
+
+        revoked = await admin_service.update_user(
+            db=self.db,
+            user_id=2,
+            payload=AdminUserUpdateRequest(can_use_karat_autopilot=False),
+            operator_user_id=1,
+        )
+        self.assertFalse(revoked["can_use_karat_autopilot"])
+
+    async def test_autopilot_answer_and_code_generation_and_ownership(self):
+        from app.schemas.karat import KaratAdminAutopilotPayload
+        from app.services.karat import autopilot as autopilot_mod
+
+        detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="standard_60",
+                interview_language="zh",
+                mode="practice",
+                language="python",
+            ),
+        )
+        await self.orchestrator.start_session(self.db, detail.session_uid, user_id=1)
+
+        # Ownership check: another user_id cannot autopilot user 1's session
+        with self.assertRaises(PermissionError):
+            await autopilot_mod.generate_admin_autopilot_response(
+                db=self.db,
+                session_uid=detail.session_uid,
+                user_id=999,
+                payload=KaratAdminAutopilotPayload(action="answer", quality="correct"),
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/test/admin/autopilot",
+            )
+
+        # Code action blocked before coding phase unlocks
+        with self.assertRaises(ValueError):
+            await autopilot_mod.generate_admin_autopilot_response(
+                db=self.db,
+                session_uid=detail.session_uid,
+                user_id=1,
+                payload=KaratAdminAutopilotPayload(action="code", quality="correct"),
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/test/admin/autopilot",
+            )
+
+        # Spoken answer generation works across tiers
+        with (
+            patch.object(
+                autopilot_mod.karat_llm_adapter,
+                "generate_json",
+                new=AsyncMock(
+                    return_value=(
+                        {
+                            "answer_text": "我会采用撤销权限时同步删除 Redis 缓存并辅以短 TTL 兜底。",
+                            "explanation": "模拟高分完整回答",
+                        },
+                        120,
+                    )
+                ),
+            ),
+            patch.object(
+                autopilot_mod.token_record_service,
+                "record_token_usage",
+                new=AsyncMock(),
+            ),
+        ):
+            res = await autopilot_mod.generate_admin_autopilot_response(
+                db=self.db,
+                session_uid=detail.session_uid,
+                user_id=1,
+                payload=KaratAdminAutopilotPayload(action="answer", quality="correct"),
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/test/admin/autopilot",
+            )
+            self.assertEqual(res.action, "answer")
+            self.assertEqual(res.quality, "correct")
+            self.assertIn("Redis", res.answer_text or "")
+            self.assertEqual(res.tokens_used, 120)
+
+        # Unlock Part 1 and test code generation + markdown fence stripping
+        db_sess = self.session.scalars(
+            select(KaratSession).where(KaratSession.session_uid == detail.session_uid)
+        ).first()
+        db_sess.unlocked_part = 1
+        db_sess.phase = KaratPhase.CODING_P1.value
+        self.session.commit()
+
+        with (
+            patch.object(
+                autopilot_mod.karat_llm_adapter,
+                "generate_json",
+                new=AsyncMock(
+                    return_value=(
+                        {
+                            "code": "```python\ndef solve(x):\n    return x\n```",
+                            "answer_text": "已完成部分实现。",
+                            "explanation": "模拟部分正确代码（缺少排序）",
+                        },
+                        180,
+                    )
+                ),
+            ),
+            patch.object(
+                autopilot_mod.token_record_service,
+                "record_token_usage",
+                new=AsyncMock(),
+            ),
+        ):
+            code_res = await autopilot_mod.generate_admin_autopilot_response(
+                db=self.db,
+                session_uid=detail.session_uid,
+                user_id=1,
+                payload=KaratAdminAutopilotPayload(
+                    action="code", quality="partial", part_number=1, language="python"
+                ),
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/test/admin/autopilot",
+            )
+            self.assertEqual(code_res.action, "code")
+            self.assertEqual(code_res.quality, "partial")
+            self.assertTrue((code_res.code or "").startswith("def solve(x):"))
+            self.assertNotIn("```", code_res.code or "")
+
+
 if __name__ == "__main__":
     unittest.main()

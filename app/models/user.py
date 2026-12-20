@@ -16,6 +16,9 @@ class User(Base, TimestampMixin):
     total_token_count = Column(Integer, default=0, nullable=False)
     is_staff = Column(Boolean, default=False)  # 是否是员工账号
     is_superuser = Column(Boolean, default=False)  # 是否是超级管理员账号
+    can_use_karat_autopilot = Column(
+        Boolean, default=False, server_default="false", nullable=False
+    )  # 是否拥有 Karat 模拟考直通车测试权限
 
     def __repr__(self):
         return f"<User id={self.id} username={self.username} email={self.email}>"

@@ -40,3 +40,12 @@ async def verify_superuser(user=Depends(verify_user)):
             detail="Forbidden: Superuser access required",
         )
     return user
+
+
+async def verify_karat_autopilot_user(user=Depends(verify_user)):
+    if not (user.is_superuser or getattr(user, "can_use_karat_autopilot", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Karat autopilot permission required",
+        )
+    return user

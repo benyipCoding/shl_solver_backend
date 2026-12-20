@@ -32,7 +32,7 @@ from app.core.karat_models import (
     KARAT_TEMPLATES,
 )
 from app.core.shl_models import SHL_MODELS
-from app.depends.jwt_guard import verify_user
+from app.depends.jwt_guard import verify_karat_autopilot_user, verify_user
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import KaratCodeSnapshot, KaratPhase, KaratSession
 from app.schemas.karat import (
@@ -42,6 +42,8 @@ from app.schemas.karat import (
     DebriefSpeakPayload,
     FinishSessionPayload,
     GenerateQuestionSetPayload,
+    KaratAdminAutopilotPayload,
+    KaratAdminAutopilotResponse,
     KaratEvaluationReport,
     KaratHistoryItem,
     KaratSessionDetail,
@@ -51,6 +53,7 @@ from app.schemas.karat import (
     SubmitPartPayload,
 )
 from app.schemas.response import APIResponse
+from app.services.karat.autopilot import generate_admin_autopilot_response
 from app.services.karat.debrief_coach import (
     regenerate_debrief_for_session,
     stream_debrief_chat,
@@ -550,6 +553,40 @@ async def speak_karat_debrief_sample(
     if not audio_bytes:
         return JSONResponse(status_code=503, content={"error": "语音合成暂不可用"})
     return Response(content=audio_bytes, media_type="audio/mpeg")
+
+
+@router.post(
+    "/sessions/{session_uid}/admin/autopilot",
+    response_model=APIResponse[KaratAdminAutopilotResponse],
+    dependencies=[Depends(verify_karat_autopilot_user)],
+)
+async def admin_karat_autopilot(
+    session_uid: str,
+    payload: KaratAdminAutopilotPayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Authorized QA Autopilot ("直通车"): generate 3-tier candidate answer or code."""
+    user_id = request.state.user.id
+    client_ip = getattr(
+        request.state, "real_ip", request.client.host if request.client else "127.0.0.1"
+    )
+    try:
+        data = await generate_admin_autopilot_response(
+            db=db,
+            session_uid=session_uid,
+            user_id=user_id,
+            payload=payload,
+            client_ip=client_ip,
+            request_path=request.url.path,
+        )
+        return APIResponse(data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+    except PermissionError as exc:
+        return APIResponse(code=403, message=str(exc))
+    except ValueError as exc:
+        return APIResponse(code=400, message=str(exc))
 
 
 @router.post(

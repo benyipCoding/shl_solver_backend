@@ -355,3 +355,28 @@ class KaratHistoryItem(BaseModel):
     parent_session_uid: Optional[str] = None
     created_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
+
+
+# ============================================================
+# Superuser-Only Autopilot ("直通车") Testing Schemas
+# ============================================================
+
+KaratAutopilotQuality = Literal["correct", "partial", "wrong"]
+KaratAutopilotAction = Literal["answer", "code"]
+
+
+class KaratAdminAutopilotPayload(BaseModel):
+    action: KaratAutopilotAction = "answer"
+    quality: KaratAutopilotQuality = "correct"
+    part_number: int = Field(1, ge=1, le=3)
+    language: Optional[KaratLanguage] = None
+    current_code: Optional[str] = None
+
+
+class KaratAdminAutopilotResponse(BaseModel):
+    action: KaratAutopilotAction
+    quality: KaratAutopilotQuality
+    answer_text: Optional[str] = None
+    code: Optional[str] = None
+    explanation: str = ""
+    tokens_used: int = 0
