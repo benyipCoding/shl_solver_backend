@@ -30,6 +30,9 @@ jobs:
             # 执行数据库迁移，确保最新表结构与约束生效
             sudo docker compose exec -T backend alembic upgrade head
 
+            # 重载 Nginx 刷新上游容器 DNS 缓存，避免 backend 重建换 IP 导致 502
+            sudo docker compose exec -T nginx nginx -s reload || sudo docker compose restart nginx
+
             # 清理被替换下来的旧镜像，以及 7 天前的构建缓存，防止磁盘被占满
             sudo docker image prune -f
             sudo docker builder prune -f --filter "until=168h"
