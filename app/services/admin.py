@@ -28,6 +28,10 @@ class AdminService:
         paid_credits = wallet.paid_credits or 0
         return free_credits, paid_credits, free_credits + paid_credits
 
+    def _order_expr(self, expr, sort_order: str, *, nulls_last: bool = False):
+        ordered = expr.asc() if sort_order == "asc" else expr.desc()
+        return ordered.nullslast() if nulls_last else ordered
+
     def _user_keyword_filter(self, keyword: Optional[str]):
         if not keyword:
             return None
@@ -51,7 +55,16 @@ class AdminService:
         is_staff: Optional[bool] = None,
         is_superuser: Optional[bool] = None,
         can_use_karat_autopilot: Optional[bool] = None,
+        start_at=None,
+        end_at=None,
+        min_credits: Optional[int] = None,
+        max_credits: Optional[int] = None,
+        sort_by: Optional[str] = None,
+        sort_order: str = "desc",
     ):
+        total_credits_expr = func.coalesce(UserCredit.free_credits, 0) + func.coalesce(
+            UserCredit.paid_credits, 0
+        )
         filters = []
         keyword_filter = self._user_keyword_filter(keyword)
         if keyword_filter is not None:
@@ -64,15 +77,50 @@ class AdminService:
             filters.append(User.is_superuser == is_superuser)
         if can_use_karat_autopilot is not None:
             filters.append(User.can_use_karat_autopilot == can_use_karat_autopilot)
+        if start_at is not None:
+            filters.append(User.created_at >= start_at)
+        if end_at is not None:
+            filters.append(User.created_at <= end_at)
+        if min_credits is not None:
+            filters.append(total_credits_expr >= min_credits)
+        if max_credits is not None:
+            filters.append(total_credits_expr <= max_credits)
 
-        total_stmt = select(func.count()).select_from(User).where(*filters)
+        direction = "asc" if sort_order == "asc" else "desc"
+        id_tie = User.id.asc() if direction == "asc" else User.id.desc()
+        sort_clauses = {
+            "created_at": (
+                self._order_expr(User.created_at, direction, nulls_last=True),
+                id_tie,
+            ),
+            "wallet_total_credits": (
+                self._order_expr(total_credits_expr, direction),
+                User.id.desc(),
+            ),
+            "total_token_count": (
+                self._order_expr(User.total_token_count, direction),
+                User.id.desc(),
+            ),
+            "username": (
+                self._order_expr(func.lower(User.username), direction, nulls_last=True),
+                id_tie,
+            ),
+        }
+        order_by = sort_clauses.get(sort_by or "created_at", sort_clauses["created_at"])
+
+        total_stmt = (
+            select(func.count())
+            .select_from(User)
+            .outerjoin(UserCredit, UserCredit.user_id == User.id)
+            .where(*filters)
+        )
         total = (await db.execute(total_stmt)).scalar_one()
 
         stmt = (
             select(User, UserCredit)
             .outerjoin(UserCredit, UserCredit.user_id == User.id)
             .where(*filters)
-            .order_by(User.created_at.desc(), User.id.desc())
+            .order_by(*order_by)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -252,13 +300,62 @@ class AdminService:
         page_size: int,
         keyword: Optional[str] = None,
         only_with_wallet: bool = False,
+        has_paid_credits: Optional[bool] = None,
+        min_total_credits: Optional[int] = None,
+        max_total_credits: Optional[int] = None,
+        sort_by: Optional[str] = None,
+        sort_order: str = "desc",
     ):
+        free_credits_expr = func.coalesce(UserCredit.free_credits, 0)
+        paid_credits_expr = func.coalesce(UserCredit.paid_credits, 0)
+        total_credits_expr = free_credits_expr + paid_credits_expr
+
         filters = []
         keyword_filter = self._user_keyword_filter(keyword)
         if keyword_filter is not None:
             filters.append(keyword_filter)
         if only_with_wallet:
             filters.append(UserCredit.id.is_not(None))
+        if has_paid_credits is True:
+            filters.append(paid_credits_expr > 0)
+        elif has_paid_credits is False:
+            filters.append(paid_credits_expr == 0)
+        if min_total_credits is not None:
+            filters.append(total_credits_expr >= min_total_credits)
+        if max_total_credits is not None:
+            filters.append(total_credits_expr <= max_total_credits)
+
+        direction = "asc" if sort_order == "asc" else "desc"
+        id_tie = User.id.asc() if direction == "asc" else User.id.desc()
+        sort_clauses = {
+            "created_at": (
+                self._order_expr(User.created_at, direction, nulls_last=True),
+                id_tie,
+            ),
+            "username": (
+                self._order_expr(func.lower(User.username), direction, nulls_last=True),
+                id_tie,
+            ),
+            "free_credits": (
+                self._order_expr(free_credits_expr, direction),
+                User.id.desc(),
+            ),
+            "paid_credits": (
+                self._order_expr(paid_credits_expr, direction),
+                User.id.desc(),
+            ),
+            "total_credits": (
+                self._order_expr(total_credits_expr, direction),
+                User.id.desc(),
+            ),
+            "last_reset_date": (
+                self._order_expr(
+                    UserCredit.last_reset_date, direction, nulls_last=True
+                ),
+                User.id.desc(),
+            ),
+        }
+        order_by = sort_clauses.get(sort_by or "created_at", sort_clauses["created_at"])
 
         total_stmt = (
             select(func.count())
@@ -272,7 +369,7 @@ class AdminService:
             select(User, UserCredit)
             .outerjoin(UserCredit, UserCredit.user_id == User.id)
             .where(*filters)
-            .order_by(User.created_at.desc(), User.id.desc())
+            .order_by(*order_by)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -354,8 +451,11 @@ class AdminService:
         keyword: Optional[str] = None,
         credit_type: Optional[CreditType] = None,
         action_type: Optional[ActionType] = None,
+        amount_direction: Optional[str] = None,
         start_at=None,
         end_at=None,
+        sort_by: Optional[str] = None,
+        sort_order: str = "desc",
     ):
         filters = []
         if user_id is not None:
@@ -364,6 +464,10 @@ class AdminService:
             filters.append(UserCreditLog.credit_type == credit_type)
         if action_type is not None:
             filters.append(UserCreditLog.action_type == action_type)
+        if amount_direction == "positive":
+            filters.append(UserCreditLog.amount > 0)
+        elif amount_direction == "negative":
+            filters.append(UserCreditLog.amount < 0)
         if start_at is not None:
             filters.append(UserCreditLog.created_at >= start_at)
         if end_at is not None:
@@ -371,6 +475,30 @@ class AdminService:
         keyword_filter = self._user_keyword_filter(keyword)
         if keyword_filter is not None:
             filters.append(keyword_filter)
+
+        direction = "asc" if sort_order == "asc" else "desc"
+        id_tie = (
+            UserCreditLog.id.asc() if direction == "asc" else UserCreditLog.id.desc()
+        )
+        sort_clauses = {
+            "created_at": (
+                self._order_expr(UserCreditLog.created_at, direction, nulls_last=True),
+                id_tie,
+            ),
+            "amount": (
+                self._order_expr(UserCreditLog.amount, direction),
+                UserCreditLog.id.desc(),
+            ),
+            "balance_after": (
+                self._order_expr(UserCreditLog.balance_after, direction),
+                UserCreditLog.id.desc(),
+            ),
+            "username": (
+                self._order_expr(func.lower(User.username), direction, nulls_last=True),
+                UserCreditLog.id.desc(),
+            ),
+        }
+        order_by = sort_clauses.get(sort_by or "created_at", sort_clauses["created_at"])
 
         total_stmt = (
             select(func.count())
@@ -384,7 +512,7 @@ class AdminService:
             select(UserCreditLog, User.username, User.email)
             .outerjoin(User, User.id == UserCreditLog.user_id)
             .where(*filters)
-            .order_by(UserCreditLog.created_at.desc(), UserCreditLog.id.desc())
+            .order_by(*order_by)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -449,14 +577,34 @@ class AdminService:
         user_id: Optional[int] = None,
         keyword: Optional[str] = None,
         model: Optional[str] = None,
+        request_path: Optional[str] = None,
+        ip: Optional[str] = None,
+        min_tokens: Optional[int] = None,
+        max_tokens: Optional[int] = None,
         start_at=None,
         end_at=None,
+        sort_by: Optional[str] = None,
+        sort_order: str = "desc",
     ):
         filters = []
         if user_id is not None:
             filters.append(TokenRecord.user_id == user_id)
         if model:
-            filters.append(TokenRecord.model == model)
+            normalized_model = model.strip()
+            if normalized_model:
+                filters.append(TokenRecord.model.ilike(f"%{normalized_model}%"))
+        if request_path:
+            normalized_path = request_path.strip()
+            if normalized_path:
+                filters.append(TokenRecord.request_path.ilike(f"%{normalized_path}%"))
+        if ip:
+            normalized_ip = ip.strip()
+            if normalized_ip:
+                filters.append(TokenRecord.ip.ilike(f"%{normalized_ip}%"))
+        if min_tokens is not None:
+            filters.append(TokenRecord.token_count >= min_tokens)
+        if max_tokens is not None:
+            filters.append(TokenRecord.token_count <= max_tokens)
         if start_at is not None:
             filters.append(TokenRecord.created_at >= start_at)
         if end_at is not None:
@@ -475,6 +623,30 @@ class AdminService:
                     )
                 )
 
+        direction = "asc" if sort_order == "asc" else "desc"
+        id_tie = TokenRecord.id.asc() if direction == "asc" else TokenRecord.id.desc()
+        sort_clauses = {
+            "created_at": (
+                self._order_expr(TokenRecord.created_at, direction, nulls_last=True),
+                id_tie,
+            ),
+            "token_count": (
+                self._order_expr(TokenRecord.token_count, direction),
+                TokenRecord.id.desc(),
+            ),
+            "model": (
+                self._order_expr(
+                    func.lower(TokenRecord.model), direction, nulls_last=True
+                ),
+                TokenRecord.id.desc(),
+            ),
+            "username": (
+                self._order_expr(func.lower(User.username), direction, nulls_last=True),
+                TokenRecord.id.desc(),
+            ),
+        }
+        order_by = sort_clauses.get(sort_by or "created_at", sort_clauses["created_at"])
+
         total_stmt = (
             select(func.count())
             .select_from(TokenRecord)
@@ -487,7 +659,7 @@ class AdminService:
             select(TokenRecord, User.username, User.email)
             .outerjoin(User, User.id == TokenRecord.user_id)
             .where(*filters)
-            .order_by(TokenRecord.created_at.desc(), TokenRecord.id.desc())
+            .order_by(*order_by)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )

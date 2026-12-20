@@ -300,6 +300,52 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(reenabled.verification_status, "verified")
 
+    async def test_list_sessions_sorting_and_redo_filter(self):
+        # Overall score desc & asc keep unevaluated session (sess-003, score=None) last
+        score_desc = await karat_admin_analytics_service.list_sessions(
+            self.db, sort_by="overall_score", sort_order="desc"
+        )
+        self.assertEqual(
+            [s.session_uid for s in score_desc.items],
+            ["sess-002", "sess-001", "sess-003"],
+        )
+
+        score_asc = await karat_admin_analytics_service.list_sessions(
+            self.db, sort_by="overall_score", sort_order="asc"
+        )
+        self.assertEqual(
+            [s.session_uid for s in score_asc.items],
+            ["sess-001", "sess-002", "sess-003"],
+        )
+
+        # Latency desc puts slow session (6200ms) first
+        lat_desc = await karat_admin_analytics_service.list_sessions(
+            self.db, sort_by="avg_latency_ms", sort_order="desc"
+        )
+        self.assertEqual(
+            [s.session_uid for s in lat_desc.items],
+            ["sess-003", "sess-002", "sess-001"],
+        )
+
+        # Friction count desc puts sess-003 (3 flags) first
+        friction_desc = await karat_admin_analytics_service.list_sessions(
+            self.db, sort_by="friction_count", sort_order="desc"
+        )
+        self.assertEqual(friction_desc.items[0].session_uid, "sess-003")
+
+        # is_redo filter
+        redo_only = await karat_admin_analytics_service.list_sessions(
+            self.db, is_redo=True
+        )
+        self.assertEqual([s.session_uid for s in redo_only.items], ["sess-002"])
+
+        first_only = await karat_admin_analytics_service.list_sessions(
+            self.db, is_redo=False
+        )
+        self.assertEqual(
+            sorted(s.session_uid for s in first_only.items), ["sess-001", "sess-003"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

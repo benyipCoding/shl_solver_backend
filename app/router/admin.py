@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,6 +65,14 @@ async def list_admin_users(
     can_use_karat_autopilot: Optional[bool] = Query(
         None, description="按 Karat 直通车测试权限过滤"
     ),
+    start_at: Optional[datetime] = Query(None, description="注册开始时间，ISO 8601 格式"),
+    end_at: Optional[datetime] = Query(None, description="注册结束时间，ISO 8601 格式"),
+    min_credits: Optional[int] = Query(None, ge=0, description="算力总余额下限"),
+    max_credits: Optional[int] = Query(None, ge=0, description="算力总余额上限"),
+    sort_by: Optional[
+        Literal["created_at", "wallet_total_credits", "total_token_count", "username"]
+    ] = Query(None, description="排序字段"),
+    sort_order: Literal["asc", "desc"] = Query("desc", description="排序方向：asc 或 desc"),
     db: AsyncSession = Depends(get_db),
 ):
     data = await admin_service.list_users(
@@ -76,6 +84,12 @@ async def list_admin_users(
         is_staff=is_staff,
         is_superuser=is_superuser,
         can_use_karat_autopilot=can_use_karat_autopilot,
+        start_at=start_at,
+        end_at=end_at,
+        min_credits=min_credits,
+        max_credits=max_credits,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
     return APIResponse(data=data)
 
@@ -126,6 +140,22 @@ async def list_admin_wallets(
     page_size: int = Query(20, ge=1, le=100, description="每页条数，最大 100"),
     keyword: Optional[str] = Query(None, description="邮箱、用户名、手机号关键字"),
     only_with_wallet: bool = Query(False, description="是否只返回已创建钱包的用户"),
+    has_paid_credits: Optional[bool] = Query(
+        None, description="是否筛选有付费算力的用户"
+    ),
+    min_total_credits: Optional[int] = Query(None, ge=0, description="总算力余额下限"),
+    max_total_credits: Optional[int] = Query(None, ge=0, description="总算力余额上限"),
+    sort_by: Optional[
+        Literal[
+            "created_at",
+            "username",
+            "free_credits",
+            "paid_credits",
+            "total_credits",
+            "last_reset_date",
+        ]
+    ] = Query(None, description="排序字段"),
+    sort_order: Literal["asc", "desc"] = Query("desc", description="排序方向：asc 或 desc"),
     db: AsyncSession = Depends(get_db),
 ):
     data = await admin_service.list_wallets(
@@ -134,6 +164,11 @@ async def list_admin_wallets(
         page_size=page_size,
         keyword=keyword,
         only_with_wallet=only_with_wallet,
+        has_paid_credits=has_paid_credits,
+        min_total_credits=min_total_credits,
+        max_total_credits=max_total_credits,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
     return APIResponse(data=data)
 
@@ -204,8 +239,15 @@ async def list_admin_credit_logs(
     keyword: Optional[str] = Query(None, description="按邮箱或用户名模糊查询"),
     credit_type: Optional[CreditType] = Query(None, description="点数类型过滤"),
     action_type: Optional[ActionType] = Query(None, description="动作类型过滤"),
+    amount_direction: Optional[Literal["positive", "negative"]] = Query(
+        None, description="变动方向过滤：positive 增加，negative 消耗/扣减"
+    ),
     start_at: Optional[datetime] = Query(None, description="开始时间，ISO 8601 格式"),
     end_at: Optional[datetime] = Query(None, description="结束时间，ISO 8601 格式"),
+    sort_by: Optional[
+        Literal["created_at", "amount", "balance_after", "username"]
+    ] = Query(None, description="排序字段"),
+    sort_order: Literal["asc", "desc"] = Query("desc", description="排序方向：asc 或 desc"),
     db: AsyncSession = Depends(get_db),
 ):
     data = await admin_service.list_credit_logs(
@@ -216,8 +258,11 @@ async def list_admin_credit_logs(
         keyword=keyword,
         credit_type=credit_type,
         action_type=action_type,
+        amount_direction=amount_direction,
         start_at=start_at,
         end_at=end_at,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
     return APIResponse(data=data)
 
@@ -248,9 +293,17 @@ async def list_admin_token_records(
     keyword: Optional[str] = Query(
         None, description="按邮箱、用户名、IP、请求路径或模型模糊查询"
     ),
-    model: Optional[str] = Query(None, description="按模型名称精确过滤"),
+    model: Optional[str] = Query(None, description="按模型名称模糊过滤"),
+    request_path: Optional[str] = Query(None, description="按请求路径模糊过滤"),
+    ip: Optional[str] = Query(None, description="按来源 IP 模糊过滤"),
+    min_tokens: Optional[int] = Query(None, ge=0, description="Token 数下限"),
+    max_tokens: Optional[int] = Query(None, ge=0, description="Token 数上限"),
     start_at: Optional[datetime] = Query(None, description="开始时间，ISO 8601 格式"),
     end_at: Optional[datetime] = Query(None, description="结束时间，ISO 8601 格式"),
+    sort_by: Optional[
+        Literal["created_at", "token_count", "model", "username"]
+    ] = Query(None, description="排序字段"),
+    sort_order: Literal["asc", "desc"] = Query("desc", description="排序方向：asc 或 desc"),
     db: AsyncSession = Depends(get_db),
 ):
     data = await admin_service.list_token_records(
@@ -260,8 +313,14 @@ async def list_admin_token_records(
         user_id=user_id,
         keyword=keyword,
         model=model,
+        request_path=request_path,
+        ip=ip,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
         start_at=start_at,
         end_at=end_at,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
     return APIResponse(data=data)
 
@@ -356,7 +415,22 @@ async def list_admin_karat_sessions(
     phase: Optional[str] = Query(None),
     recommendation: Optional[str] = Query(None),
     anomaly_only: bool = Query(False),
+    is_redo: Optional[bool] = Query(None),
     days: Optional[int] = Query(None, ge=1, le=365),
+    sort_by: Optional[
+        Literal[
+            "created_at",
+            "username",
+            "overall_score",
+            "avg_latency_ms",
+            "duration_used_seconds",
+            "unlocked_part",
+            "hint_count",
+            "turn_count",
+            "friction_count",
+        ]
+    ] = Query(None),
+    sort_order: Literal["asc", "desc"] = Query("desc"),
     db: AsyncSession = Depends(get_db),
 ):
     data = await karat_admin_analytics_service.list_sessions(
@@ -370,7 +444,10 @@ async def list_admin_karat_sessions(
         phase=phase,
         recommendation=recommendation,
         anomaly_only=anomaly_only,
+        is_redo=is_redo,
         days=days,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
     return APIResponse(data=data)
 

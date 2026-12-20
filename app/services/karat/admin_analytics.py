@@ -517,7 +517,10 @@ class KaratAdminAnalyticsService:
         phase: Optional[str] = None,
         recommendation: Optional[str] = None,
         anomaly_only: bool = False,
+        is_redo: Optional[bool] = None,
         days: Optional[int] = None,
+        sort_by: Optional[str] = None,
+        sort_order: str = "desc",
     ) -> KaratAdminSessionListResponse:
         now_utc = datetime.now(timezone.utc)
         stmt = (
@@ -539,6 +542,10 @@ class KaratAdminAnalyticsService:
             stmt = stmt.where(KaratSession.phase == phase)
         if recommendation:
             stmt = stmt.where(KaratEvaluation.karat_recommendation == recommendation)
+        if is_redo is True:
+            stmt = stmt.where(KaratSession.parent_session_id.is_not(None))
+        elif is_redo is False:
+            stmt = stmt.where(KaratSession.parent_session_id.is_(None))
         if keyword and keyword.strip():
             kw = f"%{keyword.strip()}%"
             stmt = stmt.where(
@@ -622,6 +629,10 @@ class KaratAdminAnalyticsService:
             if anomaly_only and not item.friction_flags:
                 continue
             all_items.append(item)
+
+        all_items = self._sort_session_items(
+            all_items, sort_by=sort_by, sort_order=sort_order
+        )
 
         total = len(all_items)
         total_pages = max(1, math.ceil(total / page_size)) if total else 1
@@ -876,6 +887,43 @@ class KaratAdminAnalyticsService:
             if item.id == question_set_id:
                 return item
         raise LookupError("Question set not found")
+
+    @staticmethod
+    def _sort_session_items(
+        items: list[KaratAdminSessionItem],
+        *,
+        sort_by: Optional[str],
+        sort_order: str,
+    ) -> list[KaratAdminSessionItem]:
+        key_name = sort_by or "created_at"
+        reverse = sort_order != "asc"
+
+        extractors = {
+            "created_at": lambda item: _to_utc(item.created_at),
+            "username": lambda item: (item.username or "").lower(),
+            "overall_score": lambda item: item.overall_score,
+            "avg_latency_ms": lambda item: item.avg_latency_ms,
+            "duration_used_seconds": lambda item: item.duration_used_seconds,
+            "unlocked_part": lambda item: (
+                item.unlocked_part,
+                item.duration_used_seconds,
+            ),
+            "hint_count": lambda item: item.hint_count,
+            "turn_count": lambda item: item.turn_count,
+            "friction_count": lambda item: len(item.friction_flags),
+        }
+        extractor = extractors.get(key_name, extractors["created_at"])
+
+        non_null: list[KaratAdminSessionItem] = []
+        nulls: list[KaratAdminSessionItem] = []
+        for item in items:
+            if extractor(item) is None:
+                nulls.append(item)
+            else:
+                non_null.append(item)
+
+        non_null.sort(key=extractor, reverse=reverse)
+        return non_null + nulls
 
     @staticmethod
     def _build_session_item(
