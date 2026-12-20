@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     gemini_api_key: str
     gemini_base_url: str
     openai_base_url: str
+    xpc_api_key: str | None = None
+    xpc_base_url: str | None = None
 
     # async: FastAPI / SQLAlchemy AsyncSession 使用
     database_url_async: str

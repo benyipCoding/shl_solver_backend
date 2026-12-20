@@ -24,7 +24,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    pids_limit: 128
+    init: true
+    pids_limit: 256
     mem_limit: 1g
     cpus: 2.0
     tmpfs:

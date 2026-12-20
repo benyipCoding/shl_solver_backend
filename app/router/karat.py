@@ -23,7 +23,9 @@ from app.core.karat_models import (
     DEFAULT_KARAT_EVALUATOR_MODEL,
     DEFAULT_KARAT_INTERVIEWER_MODEL,
     KARAT_ACCENTS,
+    KARAT_BETA_GPT_ONLY,
     KARAT_DOMAINS,
+    KARAT_GPT_MODELS,
     KARAT_INTERVIEW_LANGUAGES,
     KARAT_LEVELS,
     KARAT_SPEECH_RATES,
@@ -75,16 +77,55 @@ router = APIRouter(
 async def get_karat_options(db: AsyncSession = Depends(get_db)):
     """Return available domains, levels, templates, accents, speech rates, models & question sets."""
     all_llms = await llms_service.list_all(db)
-    supported_models = [
-        {"id": m.id, "key": m.key, "name": m.name, "tag": m.tag}
+    llm_by_key = {m.key: m for m in all_llms}
+
+    # Dedicated Karat GPT models routed via XPC provider (enabled during beta)
+    gpt_models = []
+    for idx, spec in enumerate(KARAT_GPT_MODELS, start=1001):
+        db_row = llm_by_key.get(spec["key"])
+        gpt_models.append(
+            {
+                "id": db_row.id if db_row else idx,
+                "key": spec["key"],
+                "name": spec["name"],
+                "tag": spec["tag"],
+                "disabled": False,
+            }
+        )
+
+    # Non-GPT Gemini models from shared `llms` table (temporarily disabled in Karat beta)
+    gemini_models = [
+        {
+            "id": m.id,
+            "key": m.key,
+            "name": m.name,
+            "tag": m.tag,
+            "disabled": KARAT_BETA_GPT_ONLY,
+        }
         for m in all_llms
-        if m.enabled and m.key in SHL_MODELS
+        if m.enabled
+        and m.key in SHL_MODELS
+        and SHL_MODELS[m.key].provider == "gemini"
     ]
-    if not supported_models:
-        supported_models = [
-            {"id": idx, "key": key, "name": key, "tag": cfg.provider}
+    if not gemini_models:
+        gemini_models = [
+            {
+                "id": idx,
+                "key": key,
+                "name": key,
+                "tag": "gemini",
+                "disabled": KARAT_BETA_GPT_ONLY,
+            }
             for idx, (key, cfg) in enumerate(SHL_MODELS.items(), 1)
+            if cfg.provider == "gemini"
         ]
+
+    # Put enabled GPT models first, followed by temporarily disabled Gemini models
+    supported_models = (
+        gpt_models + gemini_models
+        if KARAT_BETA_GPT_ONLY
+        else gemini_models + gpt_models
+    )
 
     question_sets = await karat_orchestrator_service.list_question_sets(db)
     sandbox_health = await karat_sandbox_service.check_health()

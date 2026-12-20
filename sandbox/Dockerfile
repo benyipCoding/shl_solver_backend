@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Install Node.js, npm, Java (OpenJDK), and Go from standard Debian repositories.
 # Zero dependency on ghcr.io/engineer-man/piston or GitHub Releases at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    tini \
     nodejs \
     npm \
     default-jdk-headless \
@@ -27,4 +28,5 @@ RUN chown -R sandbox:sandbox /sandbox
 USER sandbox
 EXPOSE 2000
 
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "2000"]

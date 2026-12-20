@@ -182,6 +182,12 @@ def _run_subprocess_sync(
             "output": (stdout + stderr),
             "message": "Time limit exceeded",
         }
+    finally:
+        # Ensure any detached grandchild processes (e.g. tsx/esbuild helpers) are terminated
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
 
 
 def _execute_in_tempdir(req: ExecuteRequest, canon_lang: str) -> dict[str, Any]:
@@ -231,7 +237,10 @@ def _execute_in_tempdir(req: ExecuteRequest, canon_lang: str) -> dict[str, Any]:
                 timeout_ms=req.run_timeout,
                 apply_as_limit=False,
                 mem_bytes=req.run_memory_limit,
-                extra_env={"NODE_OPTIONS": "--max-old-space-size=192"},
+                extra_env={
+                    "NODE_OPTIONS": "--max-old-space-size=192",
+                    "GOMAXPROCS": "2",
+                },
             )
         elif canon_lang == "java":
             # Detect public class name if different from Main
@@ -275,6 +284,7 @@ def _execute_in_tempdir(req: ExecuteRequest, canon_lang: str) -> dict[str, Any]:
                 timeout_ms=req.compile_timeout,
                 apply_as_limit=False,
                 mem_bytes=req.run_memory_limit,
+                extra_env={"GOMAXPROCS": "2"},
             )
             if compile_res["code"] != 0:
                 return {
@@ -290,6 +300,7 @@ def _execute_in_tempdir(req: ExecuteRequest, canon_lang: str) -> dict[str, Any]:
                 timeout_ms=req.run_timeout,
                 apply_as_limit=False,
                 mem_bytes=req.run_memory_limit,
+                extra_env={"GOMAXPROCS": "2"},
             )
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported language: {req.language}")

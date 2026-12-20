@@ -567,5 +567,91 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in zh_started.current_discussion_prompt))
 
 
+class KaratGptProviderRoutingTest(unittest.IsolatedAsyncioTestCase):
+    def test_five_karat_gpt_models_resolve_to_openai_provider(self):
+        from app.core.karat_models import (
+            KARAT_GPT_MODELS,
+            get_karat_model_provider,
+            resolve_karat_model_key,
+        )
+
+        expected_keys = [
+            "gpt-6.1-terra",
+            "gpt-5.6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+        ]
+        self.assertEqual([m["key"] for m in KARAT_GPT_MODELS], expected_keys)
+        for key in expected_keys:
+            self.assertEqual(resolve_karat_model_key(key, "gpt-6.1-terra"), key)
+            self.assertEqual(get_karat_model_provider(key), "openai")
+        with self.assertRaises(ValueError):
+            resolve_karat_model_key("gemini-4-neon", "gpt-6.2-sol")
+        self.assertEqual(get_karat_model_provider("gemini-4-hydrogen"), "gemini")
+        self.assertEqual(get_karat_model_provider("gemini-4-neon"), "gemini")
+
+    async def test_karat_gpt_routes_to_xpc_client_without_touching_tts_stt_openai(self):
+        from app.services.karat import llm_adapter as llm_adapter_mod
+        from app.services.karat import stt as stt_mod
+        from app.services.karat import tts as tts_mod
+        from app.clients import openai as default_openai_mod
+
+        # Confirm TTS & STT remain bound to the original OpenAI client
+        self.assertIs(stt_mod.get_openai_client, default_openai_mod.get_openai_client)
+        self.assertIs(tts_mod.get_openai_client, default_openai_mod.get_openai_client)
+
+        async def fake_stream():
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello XPC"))],
+                usage=None,
+            )
+            yield SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(total_tokens=42),
+            )
+
+        fake_json_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"score": 95}'))],
+            usage=SimpleNamespace(total_tokens=66),
+        )
+
+        fake_xpc = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(side_effect=[fake_stream(), fake_json_resp])
+                )
+            )
+        )
+
+        with (
+            patch.object(llm_adapter_mod, "get_xpc_openai_client", return_value=fake_xpc) as mock_xpc,
+            patch.object(default_openai_mod, "get_openai_client", side_effect=AssertionError("Must not use default OpenAI client for Karat GPT")),
+        ):
+            deltas = []
+            tokens_seen = 0
+            async for delta, tok in llm_adapter_mod.karat_llm_adapter.stream_chat(
+                model_key="gpt-6.1-sol",
+                system_prompt="You are a Karat interviewer.",
+                messages=[{"role": "user", "content": "Hi"}],
+            ):
+                if delta:
+                    deltas.append(delta)
+                if tok:
+                    tokens_seen = tok
+
+            parsed, json_tokens = await llm_adapter_mod.karat_llm_adapter.generate_json(
+                model_key="gpt-6.3-astra",
+                system_prompt="Return JSON.",
+                user_prompt="Score this.",
+            )
+
+        self.assertEqual(mock_xpc.call_count, 2)
+        self.assertEqual("".join(deltas), "Hello XPC")
+        self.assertEqual(tokens_seen, 42)
+        self.assertEqual(parsed, {"score": 95})
+        self.assertEqual(json_tokens, 66)
+
+
 if __name__ == "__main__":
     unittest.main()

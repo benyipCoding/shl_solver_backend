@@ -5,9 +5,13 @@ from typing import Literal
 from app.core.shl_models import DEFAULT_SHL_MODEL, SHL_MODELS, get_shl_model_config
 
 
-DEFAULT_KARAT_INTERVIEWER_MODEL = "gemini-4-hydrogen"
-DEFAULT_KARAT_EVALUATOR_MODEL = "gemini-4-neon"
-DEFAULT_KARAT_GENERATOR_MODEL = "gemini-4-neon"
+DEFAULT_KARAT_INTERVIEWER_MODEL = "gpt-6.1-terra"
+DEFAULT_KARAT_EVALUATOR_MODEL = "gpt-6.2-sol"
+DEFAULT_KARAT_GENERATOR_MODEL = "gpt-6.2-sol"
+
+# Beta cost-control switch: only allow XPC GPT models for new Karat sessions/generation.
+# Set to False once credit billing is enabled to re-open Gemini models in Karat.
+KARAT_BETA_GPT_ONLY = True
 
 KaratDomain = Literal["backend", "frontend", "data", "devops", "qa", "ml_ai"]
 KaratLevel = Literal["junior", "mid", "senior"]
@@ -145,14 +149,30 @@ KARAT_RECOMMENDATION_TIERS = [
 ]
 
 
+KARAT_GPT_MODELS: list[dict[str, str]] = [
+    {"key": "gpt-6.1-terra", "name": "GPT-6.1 Terra", "tag": "GPT"},
+    {"key": "gpt-5.6-sol", "name": "GPT-5.6 Sol", "tag": "GPT"},
+    {"key": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "tag": "GPT"},
+    {"key": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "tag": "GPT"},
+    {"key": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "tag": "GPT"},
+]
+KARAT_GPT_MODEL_KEYS: set[str] = {m["key"] for m in KARAT_GPT_MODELS}
+
+
 def resolve_karat_model_key(requested_key: str | None, fallback: str) -> str:
-    """Resolve model key using the shared SHL_MODELS registry."""
+    """Resolve model key using Karat GPT registry + shared Gemini SHL_MODELS registry."""
     if not requested_key:
         return fallback
+    if requested_key in KARAT_GPT_MODEL_KEYS:
+        return requested_key
     if requested_key in SHL_MODELS:
+        if KARAT_BETA_GPT_ONLY:
+            raise ValueError("内测阶段暂仅开放 GPT 系列模型，其他模型将在后续开放")
         return requested_key
     raise ValueError(f"Unsupported Karat model: {requested_key}")
 
 
 def get_karat_model_provider(model_key: str) -> Literal["gemini", "openai"]:
+    if model_key in KARAT_GPT_MODEL_KEYS:
+        return "openai"
     return get_shl_model_config(model_key).provider

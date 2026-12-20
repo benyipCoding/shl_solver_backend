@@ -12,6 +12,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.karat import KaratQuestionSet
+from app.services.karat.seed_pack_backend import BACKEND_EXTRA_SEED_SETS
+from app.services.karat.seed_pack_devops import DEVOPS_EXTRA_SEED_SETS
+from app.services.karat.seed_pack_frontend import FRONTEND_EXTRA_SEED_SETS
 from app.services.karat.seed_questions_extended import EXTENDED_SEED_QUESTION_SETS
 from app.services.karat.seed_questions_zh import SEED_TRANSLATIONS_ZH
 
@@ -2929,8 +2932,14 @@ def _merge_zh_overlay(slug: str, blueprint: dict) -> dict:
 
 
 def get_all_seed_question_sets() -> list[dict]:
-    """Return all built-in Karat seed sets across all 6 Engineering Tracks."""
-    return list(SEED_QUESTION_SETS) + list(EXTENDED_SEED_QUESTION_SETS)
+    """Return all built-in Karat seed sets across all 6 Engineering Tracks (36 total)."""
+    return (
+        list(SEED_QUESTION_SETS)
+        + list(BACKEND_EXTRA_SEED_SETS)
+        + list(FRONTEND_EXTRA_SEED_SETS)
+        + list(EXTENDED_SEED_QUESTION_SETS)
+        + list(DEVOPS_EXTRA_SEED_SETS)
+    )
 
 
 async def ensure_seed_question_sets(db: AsyncSession) -> int:

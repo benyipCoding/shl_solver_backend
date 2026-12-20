@@ -8,7 +8,7 @@ from typing import Any, AsyncGenerator
 from google.genai import types
 
 from app.clients.gemini import get_gemini_client
-from app.clients.openai import get_openai_client
+from app.clients.xpc_openai import get_xpc_openai_client
 from app.core.karat_models import get_karat_model_provider
 
 
@@ -102,7 +102,7 @@ class KaratLLMAdapter:
         messages: list[dict[str, str]],
         temperature: float,
     ) -> AsyncGenerator[tuple[str, int], None]:
-        client = get_openai_client()
+        client = get_xpc_openai_client()
         payload_messages = [{"role": "system", "content": system_prompt}] + [
             {"role": m["role"], "content": m["content"]} for m in messages
         ]
@@ -133,7 +133,7 @@ class KaratLLMAdapter:
     ) -> tuple[dict[str, Any], int]:
         provider = get_karat_model_provider(model_key)
         if provider == "openai":
-            client = get_openai_client()
+            client = get_xpc_openai_client()
             response = await client.chat.completions.create(
                 model=model_key,
                 messages=[
