@@ -91,6 +91,7 @@ class KaratAdminOverviewResponse(BaseModel):
     high_latency_sessions: int = 0
     zero_code_run_coding_sessions: int = 0
     ai_assisted_sessions: int = 0
+    external_integrity_alert_sessions: int = 0
     # Analytics Breakdowns
     funnel: list[KaratFunnelStep] = Field(default_factory=list)
     dimension_averages: dict[str, float] = Field(default_factory=dict)
@@ -123,6 +124,16 @@ class KaratAdminSessionItem(BaseModel):
     ai_assist_count: int = 0
     ai_assist_answer_count: int = 0
     ai_assist_code_count: int = 0
+    ai_assisted_parts: list[int] = Field(default_factory=list)
+    integrity_level: str = "high"  # high | medium | low
+    integrity_label: str = "独立专注完成（高参考含金量）"
+    away_count: int = 0
+    away_total_seconds: int = 0
+    away_max_seconds: int = 0
+    external_paste_count: int = 0
+    external_paste_max_chars: int = 0
+    prompt_copy_count: int = 0
+    suspicious_chain_count: int = 0
     total_tokens: int
     turn_count: int
     code_run_count: int
@@ -162,6 +173,7 @@ class KaratAdminTranscriptTurn(BaseModel):
     ctrl_action: Optional[str] = None
     ai_assisted: bool = False
     ai_assist_quality: Optional[str] = None
+    ai_assist_source: Optional[str] = None
     created_at: Optional[datetime] = None
 
 
@@ -179,6 +191,23 @@ class KaratAdminCodeSnapshot(BaseModel):
     elapsed_seconds: int = 0
     ai_assisted: bool = False
     ai_assist_quality: Optional[str] = None
+    ai_assist_source: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+class KaratAdminIntegrityEvent(BaseModel):
+    seq: int
+    event_type: str  # window_away | external_paste | code_burst | prompt_copy | ai_assist_answer | ai_assist_code
+    phase: str
+    part_number: Optional[int] = None
+    elapsed_seconds: int = 0
+    duration_ms: int = 0
+    char_count: int = 0
+    line_count: int = 0
+    reason: Optional[str] = None
+    target: Optional[str] = None
+    summary: str = ""
+    preview: Optional[str] = None
     created_at: Optional[datetime] = None
 
 
@@ -192,6 +221,8 @@ class KaratAdminSessionDetailResponse(BaseModel):
     parent_comparison: Optional[dict[str, Any]] = None
     transcript: list[KaratAdminTranscriptTurn] = Field(default_factory=list)
     code_snapshots: list[KaratAdminCodeSnapshot] = Field(default_factory=list)
+    integrity_events: list[KaratAdminIntegrityEvent] = Field(default_factory=list)
+    suspicious_chains: list[str] = Field(default_factory=list)
 
 
 class KaratAdminQuestionSetItem(BaseModel):

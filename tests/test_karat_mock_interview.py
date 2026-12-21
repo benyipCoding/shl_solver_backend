@@ -904,10 +904,310 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(admin_cand), 1)
         self.assertTrue(admin_cand[0].ai_assisted)
         self.assertEqual(admin_cand[0].ai_assist_quality, "correct")
+        self.assertEqual(admin_detail.session.ai_assisted_parts, [1])
         self.assertEqual(len(admin_detail.code_snapshots), 2)
         self.assertTrue(all(sn.ai_assisted for sn in admin_detail.code_snapshots))
         self.assertEqual(admin_detail.code_snapshots[0].trigger_type, "ai_assist")
+        self.assertEqual(admin_detail.code_snapshots[0].ai_assist_source, "ai_generated")
         self.assertEqual(admin_detail.code_snapshots[1].ai_assist_quality, "partial")
+        self.assertEqual(admin_detail.code_snapshots[1].ai_assist_source, "part_tainted")
+
+    async def test_anti_bypass_verbal_paraphrase_peek_skip_and_code_rewrite(self):
+        from app.schemas.karat import KaratAdminAutopilotPayload
+        from app.services.karat import autopilot as autopilot_mod
+        from app.services.karat.admin_analytics import karat_admin_analytics_service
+
+        detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="standard_60",
+                interview_language="zh",
+                mode="practice",
+                language="python",
+            ),
+        )
+        await self.orchestrator.start_session(self.db, detail.session_uid, user_id=1)
+
+        # Bypass Attempt 1: Call AI answer, then verbally paraphrase with 0% lexical overlap
+        with (
+            patch.object(
+                autopilot_mod.karat_llm_adapter,
+                "generate_json",
+                new=AsyncMock(
+                    return_value=(
+                        {
+                            "answer_text": "Use synchronous cache invalidation plus pub-sub fanout.",
+                            "explanation": "correct",
+                        },
+                        80,
+                    )
+                ),
+            ),
+            patch.object(autopilot_mod.token_record_service, "record_token_usage", new=AsyncMock()),
+        ):
+            await autopilot_mod.generate_admin_autopilot_response(
+                db=self.db,
+                session_uid=detail.session_uid,
+                user_id=1,
+                payload=KaratAdminAutopilotPayload(action="answer", quality="correct"),
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/test/admin/autopilot",
+            )
+
+        async def fake_stream_chat(**kwargs):
+            yield "收到。[[CTRL:{\"action\":\"NONE\",\"hint_level\":0}]]", 30
+
+        with (
+            patch("app.services.karat.orchestrator.db_client.async_session", return_value=self.db),
+            patch(
+                "app.services.karat.orchestrator.karat_llm_adapter.stream_chat",
+                side_effect=fake_stream_chat,
+            ),
+            patch(
+                "app.services.karat.orchestrator.karat_tts_service.synthesize",
+                new=AsyncMock(return_value=b"MP3"),
+            ),
+            patch(
+                "app.services.karat.orchestrator.token_record_service.record_token_usage",
+                new=AsyncMock(),
+            ),
+        ):
+            frames = []
+            async for frame in self.orchestrator.stream_candidate_turn(
+                session_uid=detail.session_uid,
+                user_id=1,
+                audio_bytes=None,
+                audio_mime=None,
+                audio_filename=None,
+                fallback_text="我直接用自己的话口述一遍完全不同的中文表达。",
+                current_code="",
+                language="python",
+                part_number=1,
+                last_run_summary=None,
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/turn",
+                ai_assisted=False,
+            ):
+                frames.append(frame)
+
+        user_frame = next(f for f in frames if f.startswith("event: user_transcript"))
+        self.assertTrue(json.loads(user_frame.split("data: ", 1)[1])["ai_assisted"])
+
+        # Bypass Attempt 2: Call AI answer and NEVER send a reply (peek-and-skip)
+        with (
+            patch.object(
+                autopilot_mod.karat_llm_adapter,
+                "generate_json",
+                new=AsyncMock(
+                    return_value=(
+                        {"answer_text": "Hidden peeked answer text.", "explanation": "peek"},
+                        70,
+                    )
+                ),
+            ),
+            patch.object(autopilot_mod.token_record_service, "record_token_usage", new=AsyncMock()),
+        ):
+            await autopilot_mod.generate_admin_autopilot_response(
+                db=self.db,
+                session_uid=detail.session_uid,
+                user_id=1,
+                payload=KaratAdminAutopilotPayload(action="answer", quality="partial"),
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/test/admin/autopilot",
+            )
+
+        # Unlock Part 1 & Part 2; Bypass Attempt 3: AI code on Part 1 -> Reset -> rewrite in JS (0% overlap)
+        db_sess = self.session.scalars(
+            select(KaratSession).where(KaratSession.session_uid == detail.session_uid)
+        ).first()
+        db_sess.unlocked_part = 2
+        db_sess.phase = KaratPhase.CODING_P1.value
+        self.session.commit()
+
+        with (
+            patch.object(
+                autopilot_mod.karat_llm_adapter,
+                "generate_json",
+                new=AsyncMock(
+                    return_value=(
+                        {"code": "def f(a):\n    return sorted(set(a))\n", "explanation": "ok"},
+                        90,
+                    )
+                ),
+            ),
+            patch.object(autopilot_mod.token_record_service, "record_token_usage", new=AsyncMock()),
+        ):
+            await autopilot_mod.generate_admin_autopilot_response(
+                db=self.db,
+                session_uid=detail.session_uid,
+                user_id=1,
+                payload=KaratAdminAutopilotPayload(
+                    action="code", quality="correct", part_number=1, language="python"
+                ),
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/test/admin/autopilot",
+            )
+
+        # User resets & switches to JavaScript with completely renamed identifiers on Part 1,
+        # AND writes honest code on Part 2 (no AI called on Part 2)
+        with patch(
+            "app.services.karat.orchestrator.karat_sandbox_service.run_free_code",
+            new=AsyncMock(
+                return_value=SimpleNamespace(stdout="ok", stderr="", runtime_ms=8, exit_code=0, timed_out=False, passed_tests=0, total_tests=0, cases=[])
+            ),
+        ):
+            await self.orchestrator.run_free_code(
+                self.db,
+                detail.session_uid,
+                user_id=1,
+                payload=RunCodePayload(
+                    part_number=1,
+                    language="javascript",
+                    code="function completelyRenamed(z) { return []; }",
+                    elapsed_seconds=120,
+                    ai_assisted=False,
+                ),
+            )
+            await self.orchestrator.run_free_code(
+                self.db,
+                detail.session_uid,
+                user_id=1,
+                payload=RunCodePayload(
+                    part_number=2,
+                    language="python",
+                    code="def honest_part2(x): return x",
+                    elapsed_seconds=180,
+                    ai_assisted=False,
+                ),
+            )
+
+        admin_detail = await karat_admin_analytics_service.get_session_detail(self.db, detail.session_uid)
+        # 2 answer assists (1 paraphrased + 1 unconsumed peek) + 1 code assist = 3
+        self.assertEqual(admin_detail.session.ai_assist_answer_count, 2)
+        self.assertEqual(admin_detail.session.ai_assist_code_count, 1)
+        self.assertEqual(admin_detail.session.ai_assist_count, 3)
+        self.assertEqual(admin_detail.session.ai_assisted_parts, [1])
+
+        # Paraphrased turn flagged as post_assist_turn
+        cand_turns = [t for t in admin_detail.transcript if t.role == "candidate"]
+        self.assertEqual(len(cand_turns), 1)
+        self.assertTrue(cand_turns[0].ai_assisted)
+        self.assertEqual(cand_turns[0].ai_assist_source, "post_assist_turn")
+
+        # Unconsumed peek surfaced inline in CMS audit transcript!
+        peek_turns = [t for t in admin_detail.transcript if t.role == "ai_assist_audit"]
+        self.assertEqual(len(peek_turns), 1)
+        self.assertEqual(peek_turns[0].ai_assist_source, "unconsumed_peek")
+        self.assertIn("Hidden peeked answer text", peek_turns[0].text)
+
+        # Part 1 JS rewrite is STILL flagged as part_tainted; honest Part 2 stays clean!
+        p1_snaps = [sn for sn in admin_detail.code_snapshots if sn.part_number == 1]
+        p2_snaps = [sn for sn in admin_detail.code_snapshots if sn.part_number == 2]
+        self.assertEqual(len(p1_snaps), 2)
+        self.assertTrue(all(sn.ai_assisted for sn in p1_snaps))
+        self.assertEqual(p1_snaps[1].ai_assist_source, "part_tainted")
+        self.assertEqual(len(p2_snaps), 1)
+        self.assertFalse(p2_snaps[0].ai_assisted)
+
+    async def test_passive_integrity_telemetry_and_composite_chain_detection(self):
+        from app.schemas.karat import TelemetryBatchPayload, TelemetryEventItem
+        from app.services.karat.admin_analytics import karat_admin_analytics_service
+
+        detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="standard_60",
+                interview_language="zh",
+                mode="practice",
+                language="python",
+            ),
+        )
+        await self.orchestrator.start_session(self.db, detail.session_uid, user_id=1)
+
+        # Record a classic external AI tool chain: prompt_copy -> window_away (28s) -> external_paste (260 chars)
+        # Plus a tiny 800ms flicker that MUST be ignored as noise!
+        res = await self.orchestrator.record_telemetry_batch(
+            self.db,
+            detail.session_uid,
+            user_id=1,
+            payload=TelemetryBatchPayload(
+                events=[
+                    TelemetryEventItem(
+                        event_type="window_away",
+                        phase="CODING_P1",
+                        part_number=1,
+                        elapsed_seconds=100,
+                        duration_ms=800,  # Noise < 1.5s -> ignored
+                        reason="window_blur",
+                    ),
+                    TelemetryEventItem(
+                        event_type="prompt_copy",
+                        phase="CODING_P1",
+                        part_number=1,
+                        elapsed_seconds=300,
+                        char_count=420,
+                        preview="Given a list of badge access records...",
+                    ),
+                    TelemetryEventItem(
+                        event_type="window_away",
+                        phase="CODING_P1",
+                        part_number=1,
+                        elapsed_seconds=305,
+                        duration_ms=28000,
+                        reason="tab_hidden",
+                    ),
+                    TelemetryEventItem(
+                        event_type="external_paste",
+                        phase="CODING_P1",
+                        part_number=1,
+                        elapsed_seconds=338,
+                        char_count=260,
+                        line_count=12,
+                        target="editor",
+                        preview="def find_mismatched_entries(records):\n    inside = set()",
+                    ),
+                ]
+            ),
+        )
+        self.assertEqual(res["recorded"], 3)
+
+        # Ensure telemetry events do NOT leak into user dialogue transcript
+        sess_detail = await self.orchestrator.get_session_detail(self.db, detail.session_uid, user_id=1)
+        self.assertEqual(sess_detail.transcript, [])
+
+        # CMS Overview & Sessions list surface low integrity + composite chain
+        ov = await karat_admin_analytics_service.get_overview(self.db, days=30)
+        self.assertEqual(ov.external_integrity_alert_sessions, 1)
+
+        listed = await karat_admin_analytics_service.list_sessions(self.db)
+        item = listed.items[0]
+        self.assertEqual(item.integrity_level, "low")
+        self.assertEqual(item.away_count, 1)
+        self.assertEqual(item.away_total_seconds, 28)
+        self.assertEqual(item.external_paste_count, 1)
+        self.assertEqual(item.external_paste_max_chars, 260)
+        self.assertEqual(item.prompt_copy_count, 1)
+        self.assertEqual(item.suspicious_chain_count, 1)
+        self.assertIn("切屏+粘贴链路", item.friction_flags)
+        self.assertIn("外部粘贴", item.friction_flags)
+
+        # CMS Session Inspector exposes full chronological integrity_events & chain descriptions
+        admin_detail = await karat_admin_analytics_service.get_session_detail(self.db, detail.session_uid)
+        self.assertEqual(len(admin_detail.transcript), 0)
+        self.assertEqual(len(admin_detail.integrity_events), 3)
+        self.assertEqual(
+            [e.event_type for e in admin_detail.integrity_events],
+            ["prompt_copy", "window_away", "external_paste"],
+        )
+        self.assertEqual(len(admin_detail.suspicious_chains), 1)
+        self.assertIn("复制题干", admin_detail.suspicious_chains[0])
+        self.assertIn("外部粘贴", admin_detail.suspicious_chains[0])
 
     async def test_soft_delete_hides_from_history_and_reopens_question_for_auto_pick(self):
         detail = await self.orchestrator.create_session(

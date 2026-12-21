@@ -149,6 +149,38 @@ class FinishSessionPayload(BaseModel):
     abandoned: bool = False
 
 
+class TelemetryEventItem(BaseModel):
+    event_type: Literal["window_away", "external_paste", "code_burst", "prompt_copy"]
+    phase: str = "DISCUSSION"
+    part_number: Optional[int] = Field(default=None, ge=1, le=3)
+    elapsed_seconds: int = Field(default=0, ge=0)
+    duration_ms: int = Field(default=0, ge=0, le=3_600_000)
+    char_count: int = Field(default=0, ge=0, le=200_000)
+    line_count: int = Field(default=0, ge=0, le=10_000)
+    reason: Optional[str] = Field(default=None, max_length=40)
+    target: Optional[str] = Field(default=None, max_length=40)
+    preview: Optional[str] = Field(default=None, max_length=260)
+
+
+class TelemetryBatchPayload(BaseModel):
+    events: list[TelemetryEventItem] = Field(default_factory=list, max_length=50)
+
+
+class KaratIntegritySummary(BaseModel):
+    integrity_level: Literal["high", "medium", "low"] = "high"
+    integrity_label: str = "独立专注完成（高参考含金量）"
+    away_count: int = 0
+    away_total_seconds: int = 0
+    away_max_seconds: int = 0
+    external_paste_count: int = 0
+    external_paste_total_chars: int = 0
+    external_paste_max_chars: int = 0
+    prompt_copy_count: int = 0
+    suspicious_chain_count: int = 0
+    suspicious_chain_descriptions: list[str] = Field(default_factory=list)
+    audit_flags: list[str] = Field(default_factory=list)
+
+
 class GenerateQuestionSetPayload(BaseModel):
     domain: KaratDomain = "backend"
     level: KaratLevel = "mid"
@@ -340,6 +372,8 @@ class KaratEvaluationReport(BaseModel):
     transcript: list[TranscriptTurnItem] = Field(default_factory=list)
     hint_count: int = 0
     ai_assist_count: int = 0
+    ai_assisted_parts: list[int] = Field(default_factory=list)
+    integrity_summary: KaratIntegritySummary = Field(default_factory=KaratIntegritySummary)
     duration_used_seconds: int = 0
     evaluator_model: str = ""
     parent_comparison: Optional[dict[str, Any]] = None

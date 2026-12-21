@@ -51,6 +51,7 @@ from app.schemas.karat import (
     SaveCodeSnapshotPayload,
     SessionEventPayload,
     SubmitPartPayload,
+    TelemetryBatchPayload,
 )
 from app.schemas.response import APIResponse
 from app.services.karat.autopilot import generate_admin_autopilot_response
@@ -378,6 +379,25 @@ async def save_karat_snapshot(
     user_id = request.state.user.id
     try:
         data = await karat_orchestrator_service.save_code_snapshot(
+            db, session_uid, user_id, payload
+        )
+        return APIResponse(data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+    except PermissionError as exc:
+        return APIResponse(code=403, message=str(exc))
+
+
+@router.post("/sessions/{session_uid}/telemetry", response_model=APIResponse)
+async def record_karat_telemetry(
+    session_uid: str,
+    payload: TelemetryBatchPayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    user_id = request.state.user.id
+    try:
+        data = await karat_orchestrator_service.record_telemetry_batch(
             db, session_uid, user_id, payload
         )
         return APIResponse(data=data)

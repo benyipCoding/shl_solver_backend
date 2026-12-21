@@ -32,11 +32,13 @@ from app.schemas.karat import (
     FailedTestCaseItem,
     KaratBlueprint,
     KaratEvaluationReport,
+    KaratIntegritySummary,
     PartBreakdownItem,
     ReadingMissItem,
     SpeakingUpgradeItem,
     TranscriptTurnItem,
 )
+from app.services.karat.integrity import compute_integrity_summary
 from app.services.karat.llm_adapter import karat_llm_adapter
 from app.services.karat.orchestrator import compute_ai_assist_counts
 from app.services.karat.sandbox import SandboxUnavailableError, karat_sandbox_service
@@ -628,21 +630,39 @@ async def get_evaluation_report(
         if isinstance(m, dict) and m.get("role") in ("user", "assistant")
     ]
 
-    ai_code_snap_count = len(
-        (
-            await db.execute(
-                select(KaratCodeSnapshot.id).where(
-                    KaratCodeSnapshot.session_id == session.id,
-                    KaratCodeSnapshot.trigger_type == "ai_assist",
-                )
+    ai_code_snap_parts = (
+        await db.execute(
+            select(KaratCodeSnapshot.part_number).where(
+                KaratCodeSnapshot.session_id == session.id,
+                KaratCodeSnapshot.trigger_type == "ai_assist",
             )
         )
-        .scalars()
-        .all()
+    ).scalars().all()
+    ai_code_snap_count = len(ai_code_snap_parts)
+    ai_assisted_parts = sorted(
+        {int(p) for p in ai_code_snap_parts}
+        | {
+            int(t.meta_json["part_number"])
+            for t in turns
+            if t.role == "system_event"
+            and isinstance(t.meta_json, dict)
+            and t.meta_json.get("ai_assist")
+            and t.meta_json.get("action") == "code"
+            and t.meta_json.get("part_number") is not None
+        }
     )
-    ai_assist_total, _, _ = compute_ai_assist_counts(
+    ai_assist_total, _, ai_assist_code = compute_ai_assist_counts(
         [(t.role, t.meta_json) for t in turns],
         ai_code_snapshot_count=ai_code_snap_count,
+    )
+    integrity_summary = compute_integrity_summary(
+        [
+            (t.elapsed_seconds, t.phase, t.meta_json)
+            for t in turns
+            if t.role == "telemetry_event"
+        ],
+        ai_assist_count=ai_assist_total,
+        ai_assist_code_count=ai_assist_code,
     )
 
     return KaratEvaluationReport(
@@ -684,10 +704,12 @@ async def get_evaluation_report(
                 created_at=t.created_at,
             )
             for t in turns
-            if t.role != "system_event"
+            if t.role in ("interviewer", "candidate")
         ],
         hint_count=session.hint_count,
         ai_assist_count=ai_assist_total,
+        ai_assisted_parts=ai_assisted_parts,
+        integrity_summary=KaratIntegritySummary(**integrity_summary.to_dict()),
         duration_used_seconds=duration_used,
         evaluator_model=ev.evaluator_model,
         parent_comparison=parent_comparison,

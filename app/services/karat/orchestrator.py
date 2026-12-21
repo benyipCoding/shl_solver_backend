@@ -45,7 +45,13 @@ from app.schemas.karat import (
     SaveCodeSnapshotPayload,
     SessionEventPayload,
     SubmitPartPayload,
+    TelemetryBatchPayload,
     TranscriptTurnItem,
+)
+from app.services.karat.integrity import (
+    AWAY_MIN_MS,
+    MAX_TELEMETRY_EVENTS_PER_SESSION,
+    format_telemetry_event_summary,
 )
 from app.services.karat.llm_adapter import karat_llm_adapter
 from app.services.karat.sandbox import karat_sandbox_service
@@ -471,7 +477,7 @@ class KaratOrchestratorService:
                     created_at=t.created_at,
                 )
                 for t in turns
-                if t.role != "system_event"
+                if t.role in ("interviewer", "candidate")
             ],
         )
 
@@ -519,6 +525,65 @@ class KaratOrchestratorService:
         await db.commit()
         return {"saved": True, "part_number": payload.part_number}
 
+    async def record_telemetry_batch(
+        self,
+        db: AsyncSession,
+        session_uid: str,
+        user_id: int,
+        payload: TelemetryBatchPayload,
+    ) -> dict[str, Any]:
+        """Persist passive focus & integrity telemetry events (zero schema migration)."""
+        session, _ = await self._load_session_and_qset(db, session_uid, user_id)
+        if not payload.events or session.phase == KaratPhase.LOBBY.value:
+            return {"recorded": 0}
+
+        existing_count = (
+            await db.scalar(
+                select(func.count(KaratTranscriptTurn.id)).where(
+                    KaratTranscriptTurn.session_id == session.id,
+                    KaratTranscriptTurn.role == "telemetry_event",
+                )
+            )
+        ) or 0
+        remaining_quota = max(0, MAX_TELEMETRY_EVENTS_PER_SESSION - int(existing_count))
+        if remaining_quota == 0:
+            return {"recorded": 0, "capped": True}
+
+        seq = await self._next_seq(db, session.id)
+        recorded = 0
+        for ev in payload.events[:remaining_quota]:
+            if ev.event_type == "window_away" and ev.duration_ms < AWAY_MIN_MS:
+                continue
+            meta: dict[str, Any] = {
+                "telemetry": True,
+                "event_type": ev.event_type,
+                "part_number": ev.part_number,
+                "duration_ms": ev.duration_ms,
+                "char_count": ev.char_count,
+                "line_count": ev.line_count,
+                "reason": ev.reason,
+                "target": ev.target,
+                "preview": (ev.preview or "").strip()[:240] or None,
+            }
+            summary = format_telemetry_event_summary(meta)
+            db.add(
+                KaratTranscriptTurn(
+                    session_id=session.id,
+                    seq=seq,
+                    role="telemetry_event",
+                    phase=ev.phase or session.phase,
+                    text=summary,
+                    elapsed_seconds=ev.elapsed_seconds,
+                    meta_json=meta,
+                )
+            )
+            seq += 1
+            recorded += 1
+
+        if recorded > 0:
+            await db.commit()
+        return {"recorded": recorded}
+
     async def run_free_code(
         self,
         db: AsyncSession,
@@ -539,6 +604,33 @@ class KaratOrchestratorService:
         session.latest_code_by_part = code_map
         session.language = payload.language
 
+        # Irreversible server-side part taint: if AI code was ever generated for this Part, tag all subsequent runs
+        part_ai_assisted = bool(payload.ai_assisted)
+        part_ai_quality = payload.ai_assist_quality
+        part_ai_source = "direct" if part_ai_assisted else None
+        if not part_ai_assisted or not part_ai_quality:
+            prev_ai_snap = (
+                await db.execute(
+                    select(KaratCodeSnapshot)
+                    .where(
+                        KaratCodeSnapshot.session_id == session.id,
+                        KaratCodeSnapshot.part_number == payload.part_number,
+                        KaratCodeSnapshot.trigger_type == "ai_assist",
+                    )
+                    .order_by(desc(KaratCodeSnapshot.id))
+                    .limit(1)
+                )
+            ).scalars().first()
+            if prev_ai_snap:
+                part_ai_assisted = True
+                if not part_ai_source:
+                    part_ai_source = "part_tainted"
+                if not part_ai_quality and isinstance(prev_ai_snap.test_details_json, list):
+                    for entry in prev_ai_snap.test_details_json:
+                        if isinstance(entry, dict) and entry.get("ai_assist_quality"):
+                            part_ai_quality = str(entry["ai_assist_quality"])
+                            break
+
         snap = KaratCodeSnapshot(
             session_id=session.id,
             part_number=payload.part_number,
@@ -548,8 +640,15 @@ class KaratOrchestratorService:
             stdout=result.stdout,
             stderr=result.stderr,
             test_details_json=(
-                [{"_ai_meta": True, "ai_assisted": True, "ai_assist_quality": payload.ai_assist_quality}]
-                if payload.ai_assisted
+                [
+                    {
+                        "_ai_meta": True,
+                        "ai_assisted": True,
+                        "ai_assist_quality": part_ai_quality,
+                        "ai_assist_source": part_ai_source,
+                    }
+                ]
+                if part_ai_assisted
                 else None
             ),
             runtime_ms=result.runtime_ms,
@@ -588,13 +687,40 @@ class KaratOrchestratorService:
         session.latest_code_by_part = code_map
         session.language = payload.language
 
+        part_ai_assisted = bool(payload.ai_assisted)
+        part_ai_quality = payload.ai_assist_quality
+        part_ai_source = "direct" if part_ai_assisted else None
+        if not part_ai_assisted or not part_ai_quality:
+            prev_ai_snap = (
+                await db.execute(
+                    select(KaratCodeSnapshot)
+                    .where(
+                        KaratCodeSnapshot.session_id == session.id,
+                        KaratCodeSnapshot.part_number == payload.part_number,
+                        KaratCodeSnapshot.trigger_type == "ai_assist",
+                    )
+                    .order_by(desc(KaratCodeSnapshot.id))
+                    .limit(1)
+                )
+            ).scalars().first()
+            if prev_ai_snap:
+                part_ai_assisted = True
+                if not part_ai_source:
+                    part_ai_source = "part_tainted"
+                if not part_ai_quality and isinstance(prev_ai_snap.test_details_json, list):
+                    for entry in prev_ai_snap.test_details_json:
+                        if isinstance(entry, dict) and entry.get("ai_assist_quality"):
+                            part_ai_quality = str(entry["ai_assist_quality"])
+                            break
+
         details_payload = [c.model_dump() for c in result.cases]
-        if payload.ai_assisted:
+        if part_ai_assisted:
             details_payload.append(
                 {
                     "_ai_meta": True,
                     "ai_assisted": True,
-                    "ai_assist_quality": payload.ai_assist_quality,
+                    "ai_assist_quality": part_ai_quality,
+                    "ai_assist_source": part_ai_source,
                 }
             )
         snap = KaratCodeSnapshot(
@@ -797,37 +923,90 @@ class KaratOrchestratorService:
                 yield _sse_frame("done", {"status": "empty"})
                 return
 
-            # Server-side tamper-resistant AI-assist detection (catches paste/edit after "填入输入框")
+            # Server-side tamper-resistant AI-assist detection:
+            # 1) Direct flag from "AI 代答并发送"
+            # 2) Text similarity match against recent AI-generated answers
+            # 3) Unconsumed AI_ASSIST_ANSWER in the same phase since the last candidate turn
+            #    (catches even API peek + verbal paraphrasing via mic!)
             resolved_ai_assisted = bool(ai_assisted)
             resolved_ai_quality = (ai_assist_quality or "").strip() or None
-            if not resolved_ai_assisted or not resolved_ai_quality:
-                recent_ev_stmt = (
-                    select(KaratTranscriptTurn.meta_json)
+            resolved_ai_source: str | None = "direct" if resolved_ai_assisted else None
+            linked_event_seq: int | None = None
+
+            recent_rows = (
+                await db.execute(
+                    select(
+                        KaratTranscriptTurn.seq,
+                        KaratTranscriptTurn.role,
+                        KaratTranscriptTurn.phase,
+                        KaratTranscriptTurn.meta_json,
+                    )
                     .where(
                         KaratTranscriptTurn.session_id == session.id,
-                        KaratTranscriptTurn.role == "system_event",
+                        KaratTranscriptTurn.role.in_(["candidate", "system_event"]),
                     )
                     .order_by(desc(KaratTranscriptTurn.seq))
-                    .limit(6)
+                    .limit(12)
                 )
-                recent_metas = [
-                    m
-                    for m in (await db.execute(recent_ev_stmt)).scalars().all()
-                    if isinstance(m, dict) and m.get("ai_assist") and m.get("action") == "answer"
-                ]
-                matched, matched_quality = match_recent_ai_assist_answer(
-                    transcript, recent_metas
-                )
-                if matched:
+            ).all()
+
+            unconsumed_same_phase: list[tuple[int, dict[str, Any]]] = []
+            hit_prev_candidate = False
+            recent_answer_events: list[tuple[int, dict[str, Any]]] = []
+            for ev_seq, ev_role, ev_phase, ev_meta in recent_rows:
+                if ev_role == "candidate":
+                    hit_prev_candidate = True
+                    continue
+                if (
+                    isinstance(ev_meta, dict)
+                    and ev_meta.get("ai_assist")
+                    and ev_meta.get("action") == "answer"
+                ):
+                    recent_answer_events.append((int(ev_seq), ev_meta))
+                    if not hit_prev_candidate and ev_phase == session.phase:
+                        unconsumed_same_phase.append((int(ev_seq), ev_meta))
+
+            if resolved_ai_assisted:
+                if unconsumed_same_phase:
+                    linked_event_seq = unconsumed_same_phase[0][0]
+                    if not resolved_ai_quality:
+                        resolved_ai_quality = (
+                            str(unconsumed_same_phase[0][1].get("quality") or "") or None
+                        )
+            else:
+                # Check text similarity first
+                for ev_seq, ev_meta in recent_answer_events:
+                    matched, matched_quality = match_recent_ai_assist_answer(
+                        transcript, [ev_meta]
+                    )
+                    if matched:
+                        resolved_ai_assisted = True
+                        resolved_ai_source = "matched_text"
+                        linked_event_seq = ev_seq
+                        if not resolved_ai_quality and matched_quality:
+                            resolved_ai_quality = matched_quality
+                        break
+                # Even with 0% text overlap (e.g. verbal paraphrase after API peek),
+                # an unconsumed AI_ASSIST_ANSWER immediately before this turn in the same phase taints it!
+                if not resolved_ai_assisted and unconsumed_same_phase:
+                    ev_seq, ev_meta = unconsumed_same_phase[0]
                     resolved_ai_assisted = True
-                    if not resolved_ai_quality and matched_quality:
-                        resolved_ai_quality = matched_quality
+                    resolved_ai_source = "post_assist_turn"
+                    linked_event_seq = ev_seq
+                    if not resolved_ai_quality:
+                        resolved_ai_quality = (
+                            str(ev_meta.get("quality") or "") or None
+                        )
 
             cand_meta: dict[str, Any] | None = None
             if resolved_ai_assisted:
                 cand_meta = {"ai_assisted": True}
                 if resolved_ai_quality:
                     cand_meta["ai_assist_quality"] = resolved_ai_quality
+                if resolved_ai_source:
+                    cand_meta["ai_assist_source"] = resolved_ai_source
+                if linked_event_seq is not None:
+                    cand_meta["ai_assist_event_seq"] = linked_event_seq
 
             candidate_seq = await self._next_seq(db, session.id)
             cand_turn = KaratTranscriptTurn(
@@ -969,10 +1148,13 @@ class KaratOrchestratorService:
             interview_language=interview_lang,
         )
 
-        # Build recent conversation history (last 20 turns keeps latency & cost tiny)
+        # Build recent conversation history (last 20 dialogue turns keeps latency & cost tiny)
         hist_stmt = (
             select(KaratTranscriptTurn)
-            .where(KaratTranscriptTurn.session_id == session.id)
+            .where(
+                KaratTranscriptTurn.session_id == session.id,
+                KaratTranscriptTurn.role.in_(["interviewer", "candidate"]),
+            )
             .order_by(KaratTranscriptTurn.seq.desc())
             .limit(20)
         )

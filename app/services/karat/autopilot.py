@@ -117,14 +117,16 @@ async def generate_admin_autopilot_response(
     turns = (
         await db.execute(
             select(KaratTranscriptTurn)
-            .where(KaratTranscriptTurn.session_id == session.id)
+            .where(
+                KaratTranscriptTurn.session_id == session.id,
+                KaratTranscriptTurn.role.in_(["interviewer", "candidate"]),
+            )
             .order_by(KaratTranscriptTurn.seq.asc())
         )
     ).scalars().all()
     recent_dialogue = [
         {"role": t.role, "phase": t.phase, "text": t.text}
         for t in turns[-8:]
-        if t.role in ("interviewer", "candidate")
     ]
 
     # Compute elapsed seconds for immutable audit trail records

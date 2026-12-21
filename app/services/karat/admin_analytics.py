@@ -24,6 +24,7 @@ from app.models.user import User
 from app.schemas.admin import PaginationMeta
 from app.schemas.karat_admin import (
     KaratAdminCodeSnapshot,
+    KaratAdminIntegrityEvent,
     KaratAdminOverviewResponse,
     KaratAdminQuestionSetItem,
     KaratAdminSessionDetailResponse,
@@ -36,6 +37,11 @@ from app.schemas.karat_admin import (
     KaratFunnelStep,
     KaratRecentCoachQuestionItem,
     KaratTopLearnerItem,
+)
+from app.services.karat.integrity import (
+    IntegritySummary,
+    compute_integrity_summary,
+    format_telemetry_event_summary,
 )
 from app.services.karat.orchestrator import (
     compute_ai_assist_counts,
@@ -100,40 +106,51 @@ def _make_buckets(counts: dict[str, int], label_map: dict[str, str], total: int)
     return items
 
 
-def _extract_snapshot_ai_meta(details: Any) -> tuple[bool, Optional[str]]:
+def _extract_snapshot_ai_meta(details: Any) -> tuple[bool, Optional[str], Optional[str]]:
     if isinstance(details, list):
         for entry in details:
             if isinstance(entry, dict) and entry.get("ai_assisted"):
                 q = str(entry.get("ai_assist_quality") or "") or None
-                return True, q
-    return False, None
+                src = str(entry.get("ai_assist_source") or "") or None
+                return True, q, src
+    return False, None, None
 
 
 def _detect_snapshot_ai_assist(
     sn: KaratCodeSnapshot,
-    ai_code_refs_by_part: dict[int, list[tuple[str, Optional[str]]]],
-) -> tuple[bool, Optional[str]]:
-    meta_flag, meta_quality = _extract_snapshot_ai_meta(sn.test_details_json)
+    ai_code_refs_by_part: dict[int, list[tuple[int, str, Optional[str]]]],
+) -> tuple[bool, Optional[str], Optional[str]]:
+    meta_flag, meta_quality, meta_source = _extract_snapshot_ai_meta(sn.test_details_json)
     if sn.trigger_type == "ai_assist":
-        return True, meta_quality
-    if meta_flag:
-        return True, meta_quality
+        return True, meta_quality, "ai_generated"
+
     refs = ai_code_refs_by_part.get(sn.part_number) or []
+    # Irreversible Part-level taint: once AI code was generated for this Part,
+    # EVERY subsequent snapshot on that Part (run, submit, auto, final) is flagged,
+    # even if the user clicked Reset, renamed variables, or switched language.
+    preceding_refs = [r for r in refs if r[0] <= sn.id]
+    if preceding_refs:
+        latest_quality = preceding_refs[-1][2] or meta_quality
+        return True, latest_quality, meta_source or "part_tainted"
+
+    if meta_flag:
+        return True, meta_quality, meta_source or "direct"
+
     if not refs or not sn.code:
-        return False, None
+        return False, None, None
     norm_code = normalize_audit_text(sn.code)
     if not norm_code:
-        return False, None
-    for ref_norm, ref_quality in refs:
+        return False, None, None
+    for _, ref_norm, ref_quality in refs:
         if not ref_norm:
             continue
         if norm_code == ref_norm:
-            return True, ref_quality
+            return True, ref_quality, "matched_code"
         if min(len(norm_code), len(ref_norm)) >= 20 and SequenceMatcher(
             None, norm_code, ref_norm
         ).ratio() >= 0.70:
-            return True, ref_quality
-    return False, None
+            return True, ref_quality, "matched_code"
+    return False, None, None
 
 
 class KaratAdminAnalyticsService:
@@ -241,6 +258,7 @@ class KaratAdminAnalyticsService:
         high_latency_sessions = 0
         zero_code_run_coding = 0
         ai_assisted_sessions = 0
+        external_integrity_alert_sessions = 0
 
         dim_sums: dict[str, float] = defaultdict(float)
         dim_counts: dict[str, int] = defaultdict(int)
@@ -287,12 +305,23 @@ class KaratAdminAnalyticsService:
                 high_latency_sessions += 1
             if (s.unlocked_part or 0) >= 1 and code_runs_by_session.get(s.id, 0) == 0:
                 zero_code_run_coding += 1
-            ai_tot, _, _ = compute_ai_assist_counts(
+            ai_tot, _, ai_code = compute_ai_assist_counts(
                 [(t.role, t.meta_json) for t in turns],
                 ai_code_snapshot_count=ai_code_snaps_by_session.get(s.id, 0),
             )
             if ai_tot > 0:
                 ai_assisted_sessions += 1
+            integ = compute_integrity_summary(
+                [
+                    (t.elapsed_seconds, t.phase, t.meta_json)
+                    for t in turns
+                    if t.role == "telemetry_event"
+                ],
+                ai_assist_count=ai_tot,
+                ai_assist_code_count=ai_code,
+            )
+            if integ.audit_flags:
+                external_integrity_alert_sessions += 1
 
             # Funnel reach
             had_disc = any(t.phase == KaratPhase.DISCUSSION.value for t in turns) or s.phase != KaratPhase.LOBBY.value
@@ -523,6 +552,7 @@ class KaratAdminAnalyticsService:
             high_latency_sessions=high_latency_sessions,
             zero_code_run_coding_sessions=zero_code_run_coding,
             ai_assisted_sessions=ai_assisted_sessions,
+            external_integrity_alert_sessions=external_integrity_alert_sessions,
             funnel=funnel,
             dimension_averages=dimension_averages,
             domain_stats=domain_stats,
@@ -614,9 +644,9 @@ class KaratAdminAnalyticsService:
         eval_task_ids = [s.eval_task_id for s, _, _, _ in rows if s.eval_task_id]
         parent_ids = {s.parent_session_id for s, _, _, _ in rows if s.parent_session_id}
 
-        # Batch fetch turn stats, AI-assist audit markers, snapshot counts, eval tasks & parent UIDs
+        # Batch fetch turn stats, AI-assist audit markers, telemetry, snapshot counts, eval tasks & parent UIDs
         turn_stats: dict[int, dict[str, Any]] = defaultdict(
-            lambda: {"count": 0, "latencies": [], "audit_rows": []}
+            lambda: {"count": 0, "latencies": [], "audit_rows": [], "telemetry_rows": []}
         )
         if session_ids:
             t_rows = (
@@ -624,34 +654,42 @@ class KaratAdminAnalyticsService:
                     select(
                         KaratTranscriptTurn.session_id,
                         KaratTranscriptTurn.role,
+                        KaratTranscriptTurn.phase,
+                        KaratTranscriptTurn.elapsed_seconds,
                         KaratTranscriptTurn.latency_ms,
                         KaratTranscriptTurn.meta_json,
                     ).where(KaratTranscriptTurn.session_id.in_(session_ids))
                 )
             ).all()
-            for sid, role, lat, meta in t_rows:
+            for sid, role, t_phase, t_elapsed, lat, meta in t_rows:
                 if role in ("interviewer", "candidate"):
                     turn_stats[sid]["count"] += 1
                 if role == "interviewer" and (lat or 0) > 0:
                     turn_stats[sid]["latencies"].append(int(lat))
                 if role in ("candidate", "system_event") and meta:
                     turn_stats[sid]["audit_rows"].append((role, meta))
+                if role == "telemetry_event" and meta:
+                    turn_stats[sid]["telemetry_rows"].append((int(t_elapsed or 0), t_phase, meta))
 
         code_runs: dict[int, int] = defaultdict(int)
         ai_code_snaps: dict[int, int] = defaultdict(int)
+        ai_parts_by_session: dict[int, set[int]] = defaultdict(set)
         if session_ids:
             s_rows = (
                 await db.execute(
-                    select(KaratCodeSnapshot.session_id, KaratCodeSnapshot.trigger_type).where(
-                        KaratCodeSnapshot.session_id.in_(session_ids)
-                    )
+                    select(
+                        KaratCodeSnapshot.session_id,
+                        KaratCodeSnapshot.trigger_type,
+                        KaratCodeSnapshot.part_number,
+                    ).where(KaratCodeSnapshot.session_id.in_(session_ids))
                 )
             ).all()
-            for sid, trig in s_rows:
+            for sid, trig, p_num in s_rows:
                 if trig in ("run", "submit"):
                     code_runs[sid] += 1
                 elif trig == "ai_assist":
                     ai_code_snaps[sid] += 1
+                    ai_parts_by_session[sid].add(int(p_num))
 
         tasks_map: dict[str, AITask] = {}
         if eval_task_ids:
@@ -674,9 +712,25 @@ class KaratAdminAnalyticsService:
         all_items: list[KaratAdminSessionItem] = []
         for s, u, qs, ev in rows:
             t_stat = turn_stats.get(s.id)
+            audit_rows = (t_stat or {}).get("audit_rows") or []
             ai_total, ai_ans, ai_code = compute_ai_assist_counts(
-                (t_stat or {}).get("audit_rows") or [],
+                audit_rows,
                 ai_code_snapshot_count=ai_code_snaps.get(s.id, 0),
+            )
+            sess_ai_parts = set(ai_parts_by_session.get(s.id, set()))
+            for r_role, r_meta in audit_rows:
+                if (
+                    r_role == "system_event"
+                    and isinstance(r_meta, dict)
+                    and r_meta.get("ai_assist")
+                    and r_meta.get("action") == "code"
+                    and r_meta.get("part_number") is not None
+                ):
+                    sess_ai_parts.add(int(r_meta["part_number"]))
+            integ = compute_integrity_summary(
+                (t_stat or {}).get("telemetry_rows") or [],
+                ai_assist_count=ai_total,
+                ai_assist_code_count=ai_code,
             )
             item = self._build_session_item(
                 s=s,
@@ -686,6 +740,8 @@ class KaratAdminAnalyticsService:
                 turn_stat=t_stat,
                 code_run_count=code_runs.get(s.id, 0),
                 ai_assist_counts=(ai_total, ai_ans, ai_code),
+                ai_assisted_parts=sorted(sess_ai_parts),
+                integrity=integ,
                 eval_task=tasks_map.get(s.eval_task_id) if s.eval_task_id else None,
                 parent_uid=parent_uid_map.get(s.parent_session_id) if s.parent_session_id else None,
                 now_utc=now_utc,
@@ -793,6 +849,27 @@ class KaratAdminAnalyticsService:
             [(t.role, t.meta_json) for t in turns],
             ai_code_snapshot_count=ai_code_snap_count,
         )
+        ai_assisted_parts = sorted(
+            {int(sn.part_number) for sn in snapshots if sn.trigger_type == "ai_assist"}
+            | {
+                int(t.meta_json["part_number"])
+                for t in turns
+                if t.role == "system_event"
+                and isinstance(t.meta_json, dict)
+                and t.meta_json.get("ai_assist")
+                and t.meta_json.get("action") == "code"
+                and t.meta_json.get("part_number") is not None
+            }
+        )
+        integ = compute_integrity_summary(
+            [
+                (t.elapsed_seconds, t.phase, t.meta_json)
+                for t in turns
+                if t.role == "telemetry_event"
+            ],
+            ai_assist_count=ai_counts[0],
+            ai_assist_code_count=ai_counts[2],
+        )
         summary_item = self._build_session_item(
             s=s,
             u=u,
@@ -801,19 +878,136 @@ class KaratAdminAnalyticsService:
             turn_stat=turn_stat,
             code_run_count=code_run_count,
             ai_assist_counts=ai_counts,
+            ai_assisted_parts=ai_assisted_parts,
+            integrity=integ,
             eval_task=eval_task,
             parent_uid=parent_uid,
             now_utc=now_utc,
         )
 
-        # Build AI-assisted code reference index per part for tamper-resistant snapshot matching
-        ai_code_refs_by_part: dict[int, list[tuple[str, Optional[str]]]] = defaultdict(list)
+        # Build AI-assisted code reference index per part (id, normalized_code, quality)
+        ai_code_refs_by_part: dict[int, list[tuple[int, str, Optional[str]]]] = defaultdict(list)
         for sn in snapshots:
             if sn.trigger_type == "ai_assist":
-                _, q = _extract_snapshot_ai_meta(sn.test_details_json)
+                _, q, _ = _extract_snapshot_ai_meta(sn.test_details_json)
                 ai_code_refs_by_part[sn.part_number].append(
-                    (normalize_audit_text(sn.code), q)
+                    (int(sn.id), normalize_audit_text(sn.code), q)
                 )
+
+        # Determine which AI_ASSIST_ANSWER system events were already consumed by a flagged candidate turn
+        linked_ai_event_seqs: set[int] = set()
+        for t in turns:
+            if t.role == "candidate" and isinstance(t.meta_json, dict):
+                ev_seq = t.meta_json.get("ai_assist_event_seq")
+                if ev_seq is not None:
+                    try:
+                        linked_ai_event_seqs.add(int(ev_seq))
+                    except (TypeError, ValueError):
+                        pass
+
+        # Build full audit transcript: all interviewer/candidate turns + any unconsumed AI-assist answer peeks
+        audit_transcript: list[KaratAdminTranscriptTurn] = []
+        integrity_events: list[KaratAdminIntegrityEvent] = []
+        for idx, t in enumerate(turns):
+            meta = t.meta_json if isinstance(t.meta_json, dict) else {}
+            if t.role in ("interviewer", "candidate"):
+                audit_transcript.append(
+                    KaratAdminTranscriptTurn(
+                        seq=t.seq,
+                        role=t.role,
+                        phase=t.phase,
+                        text=t.text,
+                        hint_level=t.hint_level,
+                        elapsed_seconds=t.elapsed_seconds,
+                        latency_ms=t.latency_ms,
+                        token_count=t.token_count,
+                        ctrl_action=(meta.get("ctrl") or {}).get("action")
+                        if isinstance(meta.get("ctrl"), dict)
+                        else None,
+                        ai_assisted=bool(meta.get("ai_assisted")),
+                        ai_assist_quality=meta.get("ai_assist_quality"),
+                        ai_assist_source=meta.get("ai_assist_source"),
+                        created_at=t.created_at,
+                    )
+                )
+            elif t.role == "telemetry_event":
+                etype = str(meta.get("event_type") or "")
+                integrity_events.append(
+                    KaratAdminIntegrityEvent(
+                        seq=t.seq,
+                        event_type=etype,
+                        phase=t.phase,
+                        part_number=meta.get("part_number"),
+                        elapsed_seconds=t.elapsed_seconds,
+                        duration_ms=int(meta.get("duration_ms") or 0),
+                        char_count=int(meta.get("char_count") or 0),
+                        line_count=int(meta.get("line_count") or 0),
+                        reason=meta.get("reason"),
+                        target=meta.get("target"),
+                        summary=t.text or format_telemetry_event_summary(meta),
+                        preview=meta.get("preview"),
+                        created_at=t.created_at,
+                    )
+                )
+            elif t.role == "system_event" and meta.get("ai_assist"):
+                action = str(meta.get("action") or "")
+                q_str = str(meta.get("quality") or "")
+                if action == "code":
+                    p_num = meta.get("part_number")
+                    integrity_events.append(
+                        KaratAdminIntegrityEvent(
+                            seq=t.seq,
+                            event_type="ai_assist_code",
+                            phase=t.phase,
+                            part_number=int(p_num) if p_num is not None else None,
+                            elapsed_seconds=t.elapsed_seconds,
+                            summary=f"调用内置 AI 辅助生成 Part {p_num} 代码（{meta.get('language') or ''} · 档位 {q_str or '-'}）",
+                            created_at=t.created_at,
+                        )
+                    )
+                elif action == "answer":
+                    gen_text = str(meta.get("generated_text") or t.text)
+                    integrity_events.append(
+                        KaratAdminIntegrityEvent(
+                            seq=t.seq,
+                            event_type="ai_assist_answer",
+                            phase=t.phase,
+                            elapsed_seconds=t.elapsed_seconds,
+                            char_count=len(gen_text),
+                            summary=f"调用内置 AI 辅助生成回答（档位 {q_str or '-'}）",
+                            preview=gen_text[:220],
+                            created_at=t.created_at,
+                        )
+                    )
+                    # Check if linked directly OR legacy-matched by an immediately following flagged candidate turn
+                    is_linked = int(t.seq) in linked_ai_event_seqs
+                    if not is_linked:
+                        for nxt in turns[idx + 1 :]:
+                            if nxt.role == "candidate":
+                                nxt_meta = nxt.meta_json if isinstance(nxt.meta_json, dict) else {}
+                                if nxt_meta.get("ai_assisted") and nxt_meta.get("ai_assist_event_seq") is None:
+                                    is_linked = True
+                                break
+                    if not is_linked:
+                        audit_transcript.append(
+                            KaratAdminTranscriptTurn(
+                                seq=t.seq,
+                                role="ai_assist_audit",
+                                phase=t.phase,
+                                text=gen_text,
+                                hint_level=0,
+                                elapsed_seconds=t.elapsed_seconds,
+                                latency_ms=0,
+                                token_count=t.token_count,
+                                ctrl_action=None,
+                                ai_assisted=True,
+                                ai_assist_quality=q_str or None,
+                                ai_assist_source="unconsumed_peek",
+                                created_at=t.created_at,
+                            )
+                        )
+
+        integrity_events.sort(key=lambda ev_item: (ev_item.elapsed_seconds, ev_item.seq))
 
         eval_payload = None
         if ev:
@@ -839,30 +1033,7 @@ class KaratAdminAnalyticsService:
             latest_code_by_part=dict(s.latest_code_by_part or {}),
             evaluation=eval_payload,
             parent_comparison=parent_comparison,
-            transcript=[
-                KaratAdminTranscriptTurn(
-                    seq=t.seq,
-                    role=t.role,
-                    phase=t.phase,
-                    text=t.text,
-                    hint_level=t.hint_level,
-                    elapsed_seconds=t.elapsed_seconds,
-                    latency_ms=t.latency_ms,
-                    token_count=t.token_count,
-                    ctrl_action=((t.meta_json or {}).get("ctrl") or {}).get("action")
-                    if isinstance(t.meta_json, dict)
-                    else None,
-                    ai_assisted=bool((t.meta_json or {}).get("ai_assisted"))
-                    if isinstance(t.meta_json, dict)
-                    else False,
-                    ai_assist_quality=(t.meta_json or {}).get("ai_assist_quality")
-                    if isinstance(t.meta_json, dict)
-                    else None,
-                    created_at=t.created_at,
-                )
-                for t in turns
-                if t.role != "system_event"
-            ],
+            transcript=audit_transcript,
             code_snapshots=[
                 KaratAdminCodeSnapshot(
                     id=sn.id,
@@ -878,13 +1049,16 @@ class KaratAdminAnalyticsService:
                     elapsed_seconds=sn.elapsed_seconds,
                     ai_assisted=ai_snap_flag,
                     ai_assist_quality=ai_snap_quality,
+                    ai_assist_source=ai_snap_source,
                     created_at=sn.created_at,
                 )
                 for sn in snapshots
-                for ai_snap_flag, ai_snap_quality in [
+                for ai_snap_flag, ai_snap_quality, ai_snap_source in [
                     _detect_snapshot_ai_assist(sn, ai_code_refs_by_part)
                 ]
             ],
+            integrity_events=integrity_events,
+            suspicious_chains=list(integ.suspicious_chain_descriptions),
         )
 
     async def list_question_sets(self, db: AsyncSession) -> list[KaratAdminQuestionSetItem]:
@@ -1028,6 +1202,8 @@ class KaratAdminAnalyticsService:
         turn_stat: dict[str, Any] | None,
         code_run_count: int,
         ai_assist_counts: tuple[int, int, int] = (0, 0, 0),
+        ai_assisted_parts: list[int] | None = None,
+        integrity: IntegritySummary | None = None,
         eval_task: AITask | None,
         parent_uid: Optional[str],
         now_utc: datetime,
@@ -1038,10 +1214,14 @@ class KaratAdminAnalyticsService:
         stalled = _is_session_stalled(s, now_utc)
         eval_failed = bool(eval_task and eval_task.status == TaskStatus.FAILED)
         ai_total, ai_ans, ai_code = ai_assist_counts
+        integ = integrity or IntegritySummary()
 
         flags: list[str] = []
         if ai_total > 0:
             flags.append("含AI辅助作答")
+        for af in integ.audit_flags:
+            if af not in flags:
+                flags.append(af)
         if stalled:
             flags.append("疑似停滞")
         if eval_failed:
@@ -1086,6 +1266,16 @@ class KaratAdminAnalyticsService:
             ai_assist_count=ai_total,
             ai_assist_answer_count=ai_ans,
             ai_assist_code_count=ai_code,
+            ai_assisted_parts=list(ai_assisted_parts or []),
+            integrity_level=integ.integrity_level,
+            integrity_label=integ.integrity_label,
+            away_count=integ.away_count,
+            away_total_seconds=integ.away_total_seconds,
+            away_max_seconds=integ.away_max_seconds,
+            external_paste_count=integ.external_paste_count,
+            external_paste_max_chars=integ.external_paste_max_chars,
+            prompt_copy_count=integ.prompt_copy_count,
+            suspicious_chain_count=integ.suspicious_chain_count,
             total_tokens=int(s.total_tokens or 0),
             turn_count=int((turn_stat or {}).get("count", 0)),
             code_run_count=code_run_count,
