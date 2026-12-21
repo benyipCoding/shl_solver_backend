@@ -101,6 +101,8 @@ class RunCodePayload(BaseModel):
     language: KaratLanguage
     code: str
     elapsed_seconds: int = Field(0, ge=0)
+    ai_assisted: bool = False
+    ai_assist_quality: Optional[str] = None
 
 
 class SubmitPartPayload(BaseModel):
@@ -108,6 +110,8 @@ class SubmitPartPayload(BaseModel):
     language: KaratLanguage
     code: str
     elapsed_seconds: int = Field(0, ge=0)
+    ai_assisted: bool = False
+    ai_assist_quality: Optional[str] = None
 
 
 class SaveCodeSnapshotPayload(BaseModel):
@@ -188,6 +192,8 @@ class TranscriptTurnItem(BaseModel):
     text: str
     hint_level: int = 0
     elapsed_seconds: int = 0
+    ai_assisted: bool = False
+    ai_assist_quality: Optional[str] = None
     created_at: Optional[datetime] = None
 
 
@@ -333,6 +339,7 @@ class KaratEvaluationReport(BaseModel):
     has_ai_debrief: bool = False
     transcript: list[TranscriptTurnItem] = Field(default_factory=list)
     hint_count: int = 0
+    ai_assist_count: int = 0
     duration_used_seconds: int = 0
     evaluator_model: str = ""
     parent_comparison: Optional[dict[str, Any]] = None
@@ -350,6 +357,7 @@ class KaratHistoryItem(BaseModel):
     language: str
     phase: str
     hint_count: int
+    ai_assist_count: int = 0
     karat_recommendation: Optional[str] = None
     overall_score: Optional[float] = None
     parent_session_uid: Optional[str] = None

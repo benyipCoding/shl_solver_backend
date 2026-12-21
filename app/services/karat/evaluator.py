@@ -38,6 +38,7 @@ from app.schemas.karat import (
     TranscriptTurnItem,
 )
 from app.services.karat.llm_adapter import karat_llm_adapter
+from app.services.karat.orchestrator import compute_ai_assist_counts
 from app.services.karat.sandbox import SandboxUnavailableError, karat_sandbox_service
 from app.services.token_record import token_record_service
 
@@ -627,6 +628,23 @@ async def get_evaluation_report(
         if isinstance(m, dict) and m.get("role") in ("user", "assistant")
     ]
 
+    ai_code_snap_count = len(
+        (
+            await db.execute(
+                select(KaratCodeSnapshot.id).where(
+                    KaratCodeSnapshot.session_id == session.id,
+                    KaratCodeSnapshot.trigger_type == "ai_assist",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    ai_assist_total, _, _ = compute_ai_assist_counts(
+        [(t.role, t.meta_json) for t in turns],
+        ai_code_snapshot_count=ai_code_snap_count,
+    )
+
     return KaratEvaluationReport(
         session_uid=session.session_uid,
         question_title=(
@@ -657,12 +675,19 @@ async def get_evaluation_report(
                 text=t.text,
                 hint_level=t.hint_level,
                 elapsed_seconds=t.elapsed_seconds,
+                ai_assisted=bool((t.meta_json or {}).get("ai_assisted"))
+                if isinstance(t.meta_json, dict)
+                else False,
+                ai_assist_quality=(t.meta_json or {}).get("ai_assist_quality")
+                if isinstance(t.meta_json, dict)
+                else None,
                 created_at=t.created_at,
             )
             for t in turns
             if t.role != "system_event"
         ],
         hint_count=session.hint_count,
+        ai_assist_count=ai_assist_total,
         duration_used_seconds=duration_used,
         evaluator_model=ev.evaluator_model,
         parent_comparison=parent_comparison,

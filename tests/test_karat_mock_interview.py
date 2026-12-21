@@ -677,14 +677,13 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
         self.session.close()
         self.engine.dispose()
 
-    async def test_autopilot_route_strictly_requires_permission(self):
-        from fastapi import HTTPException
-        from app.depends.jwt_guard import verify_karat_autopilot_user
-        from app.models.token_record import TokenRecord
-        from app.models.user import UserCredit, UserCreditLog
+    async def test_ai_assist_route_open_to_all_authenticated_users(self):
+        from app.depends.jwt_guard import (
+            verify_karat_autopilot_user,
+            verify_superuser,
+            verify_user,
+        )
         from app.router.karat import router as karat_router
-        from app.schemas.admin import AdminUserUpdateRequest
-        from app.services.admin import admin_service
 
         matched = [
             r for r in karat_router.routes
@@ -692,63 +691,10 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(matched), 1)
         dep_callables = [d.call for d in matched[0].dependant.dependencies]
-        self.assertIn(verify_karat_autopilot_user, dep_callables)
-
-        # 1. Ordinary user (neither superuser nor granted autopilot) -> 403
-        normal_user = SimpleNamespace(
-            id=2, is_active=True, is_superuser=False, can_use_karat_autopilot=False
-        )
-        with self.assertRaises(HTTPException) as ctx:
-            await verify_karat_autopilot_user(normal_user)
-        self.assertEqual(ctx.exception.status_code, 403)
-
-        # 2. Regular developer granted `can_use_karat_autopilot=True` -> allowed
-        qa_dev_user = SimpleNamespace(
-            id=3, is_active=True, is_superuser=False, can_use_karat_autopilot=True
-        )
-        self.assertIs(await verify_karat_autopilot_user(qa_dev_user), qa_dev_user)
-
-        # 3. Superuser always allowed even with flag False
-        admin_user = SimpleNamespace(
-            id=1, is_active=True, is_superuser=True, can_use_karat_autopilot=False
-        )
-        self.assertIs(await verify_karat_autopilot_user(admin_user), admin_user)
-
-        # 4. CMS admin_service can grant, filter, and revoke the permission
-        for tbl in (UserCredit.__table__, UserCreditLog.__table__, TokenRecord.__table__):
-            tbl.create(self.engine, checkfirst=True)
-        self.session.add(
-            User(
-                id=2,
-                username="qa_dev",
-                email="qa@example.com",
-                password="x",
-                is_superuser=False,
-                can_use_karat_autopilot=False,
-            )
-        )
-        self.session.commit()
-
-        granted = await admin_service.update_user(
-            db=self.db,
-            user_id=2,
-            payload=AdminUserUpdateRequest(can_use_karat_autopilot=True),
-            operator_user_id=1,
-        )
-        self.assertTrue(granted["can_use_karat_autopilot"])
-
-        filtered = await admin_service.list_users(
-            db=self.db, page=1, page_size=20, can_use_karat_autopilot=True
-        )
-        self.assertEqual([u["id"] for u in filtered["items"]], [2])
-
-        revoked = await admin_service.update_user(
-            db=self.db,
-            user_id=2,
-            payload=AdminUserUpdateRequest(can_use_karat_autopilot=False),
-            operator_user_id=1,
-        )
-        self.assertFalse(revoked["can_use_karat_autopilot"])
+        # Open to all authenticated users (verify_user), no superuser/autopilot privilege gate
+        self.assertIn(verify_user, dep_callables)
+        self.assertNotIn(verify_karat_autopilot_user, dep_callables)
+        self.assertNotIn(verify_superuser, dep_callables)
 
     async def test_autopilot_answer_and_code_generation_and_ownership(self):
         from app.schemas.karat import KaratAdminAutopilotPayload
@@ -867,6 +813,101 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(code_res.quality, "partial")
             self.assertTrue((code_res.code or "").startswith("def solve(x):"))
             self.assertNotIn("```", code_res.code or "")
+
+        # Verify server-side tamper-resistant detection when user sends AI-generated answer
+        # even WITHOUT passing ai_assisted=True (e.g., filled into input box & slightly edited)
+        async def fake_stream_chat(**kwargs):
+            yield "不错的方案。[[CTRL:{\"action\":\"NONE\",\"hint_level\":0}]]", 50
+
+        with (
+            patch("app.services.karat.orchestrator.db_client.async_session", return_value=self.db),
+            patch(
+                "app.services.karat.orchestrator.karat_llm_adapter.stream_chat",
+                side_effect=fake_stream_chat,
+            ),
+            patch(
+                "app.services.karat.orchestrator.karat_tts_service.synthesize",
+                new=AsyncMock(return_value=b"FAKE_MP3"),
+            ),
+            patch(
+                "app.services.karat.orchestrator.token_record_service.record_token_usage",
+                new=AsyncMock(),
+            ),
+        ):
+            frames = []
+            async for frame in self.orchestrator.stream_candidate_turn(
+                session_uid=detail.session_uid,
+                user_id=1,
+                audio_bytes=None,
+                audio_mime=None,
+                audio_filename=None,
+                fallback_text="我会采用撤销权限时同步删除 Redis 缓存并辅以短 TTL 兜底。",
+                current_code="def solve(x):\n    return x\n",
+                language="python",
+                part_number=1,
+                last_run_summary=None,
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/turn",
+                ai_assisted=False,
+            ):
+                frames.append(frame)
+
+        user_frame = next(f for f in frames if f.startswith("event: user_transcript"))
+        user_payload = json.loads(user_frame.split("data: ", 1)[1])
+        self.assertTrue(user_payload["ai_assisted"])
+        self.assertEqual(user_payload["ai_assist_quality"], "correct")
+
+        # Run the AI-generated code and confirm snapshot & CMS analytics flag everything accurately
+        with patch(
+            "app.services.karat.orchestrator.karat_sandbox_service.run_free_code",
+            new=AsyncMock(
+                return_value=SimpleNamespace(stdout="ok", stderr="", runtime_ms=12, exit_code=0, timed_out=False, passed_tests=0, total_tests=0, cases=[])
+            ),
+        ):
+            await self.orchestrator.run_free_code(
+                self.db,
+                detail.session_uid,
+                user_id=1,
+                payload=RunCodePayload(
+                    part_number=1,
+                    language="python",
+                    code="def solve(x):\n    return x\n",
+                    elapsed_seconds=60,
+                    ai_assisted=False,  # Even without client flag, server matches AI snapshot!
+                ),
+            )
+
+        # User session detail & history include AI markers
+        sess_detail = await self.orchestrator.get_session_detail(self.db, detail.session_uid, user_id=1)
+        cand_turns = [t for t in sess_detail.transcript if t.role == "candidate"]
+        self.assertEqual(len(cand_turns), 1)
+        self.assertTrue(cand_turns[0].ai_assisted)
+        self.assertEqual(cand_turns[0].ai_assist_quality, "correct")
+
+        hist = await self.orchestrator.list_user_history(self.db, user_id=1)
+        self.assertEqual(hist[0].ai_assist_count, 2)  # 1 answer + 1 code, no double-counting
+
+        # CMS Analytics & Session Inspector show full AI audit trail
+        from app.services.karat.admin_analytics import karat_admin_analytics_service
+
+        ov = await karat_admin_analytics_service.get_overview(self.db, days=30)
+        self.assertEqual(ov.ai_assisted_sessions, 1)
+
+        listed = await karat_admin_analytics_service.list_sessions(self.db)
+        self.assertEqual(listed.items[0].ai_assist_count, 2)
+        self.assertEqual(listed.items[0].ai_assist_answer_count, 1)
+        self.assertEqual(listed.items[0].ai_assist_code_count, 1)
+        self.assertIn("含AI辅助作答", listed.items[0].friction_flags)
+
+        admin_detail = await karat_admin_analytics_service.get_session_detail(self.db, detail.session_uid)
+        admin_cand = [t for t in admin_detail.transcript if t.role == "candidate"]
+        self.assertEqual(len(admin_cand), 1)
+        self.assertTrue(admin_cand[0].ai_assisted)
+        self.assertEqual(admin_cand[0].ai_assist_quality, "correct")
+        self.assertEqual(len(admin_detail.code_snapshots), 2)
+        self.assertTrue(all(sn.ai_assisted for sn in admin_detail.code_snapshots))
+        self.assertEqual(admin_detail.code_snapshots[0].trigger_type, "ai_assist")
+        self.assertEqual(admin_detail.code_snapshots[1].ai_assist_quality, "partial")
 
     async def test_soft_delete_hides_from_history_and_reopens_question_for_auto_pick(self):
         detail = await self.orchestrator.create_session(

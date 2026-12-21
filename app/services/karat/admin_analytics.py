@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 import math
 from typing import Any, Optional
 
@@ -35,6 +36,10 @@ from app.schemas.karat_admin import (
     KaratFunnelStep,
     KaratRecentCoachQuestionItem,
     KaratTopLearnerItem,
+)
+from app.services.karat.orchestrator import (
+    compute_ai_assist_counts,
+    normalize_audit_text,
 )
 
 STALLED_MINUTES = 90
@@ -95,6 +100,42 @@ def _make_buckets(counts: dict[str, int], label_map: dict[str, str], total: int)
     return items
 
 
+def _extract_snapshot_ai_meta(details: Any) -> tuple[bool, Optional[str]]:
+    if isinstance(details, list):
+        for entry in details:
+            if isinstance(entry, dict) and entry.get("ai_assisted"):
+                q = str(entry.get("ai_assist_quality") or "") or None
+                return True, q
+    return False, None
+
+
+def _detect_snapshot_ai_assist(
+    sn: KaratCodeSnapshot,
+    ai_code_refs_by_part: dict[int, list[tuple[str, Optional[str]]]],
+) -> tuple[bool, Optional[str]]:
+    meta_flag, meta_quality = _extract_snapshot_ai_meta(sn.test_details_json)
+    if sn.trigger_type == "ai_assist":
+        return True, meta_quality
+    if meta_flag:
+        return True, meta_quality
+    refs = ai_code_refs_by_part.get(sn.part_number) or []
+    if not refs or not sn.code:
+        return False, None
+    norm_code = normalize_audit_text(sn.code)
+    if not norm_code:
+        return False, None
+    for ref_norm, ref_quality in refs:
+        if not ref_norm:
+            continue
+        if norm_code == ref_norm:
+            return True, ref_quality
+        if min(len(norm_code), len(ref_norm)) >= 20 and SequenceMatcher(
+            None, norm_code, ref_norm
+        ).ratio() >= 0.70:
+            return True, ref_quality
+    return False, None
+
+
 class KaratAdminAnalyticsService:
     async def get_overview(
         self,
@@ -152,8 +193,9 @@ class KaratAdminAnalyticsService:
                 if t.role == "interviewer" and (t.latency_ms or 0) > 0:
                     all_ai_latencies.append(int(t.latency_ms))
 
-        # Code runs per session
+        # Code runs & AI-assist code snapshots per session
         code_runs_by_session: dict[int, int] = defaultdict(int)
+        ai_code_snaps_by_session: dict[int, int] = defaultdict(int)
         if session_ids:
             snap_rows = (
                 await db.execute(
@@ -165,6 +207,8 @@ class KaratAdminAnalyticsService:
             for sid, trig in snap_rows:
                 if trig in ("run", "submit"):
                     code_runs_by_session[sid] += 1
+                elif trig == "ai_assist":
+                    ai_code_snaps_by_session[sid] += 1
 
         # AI Task failure counts
         task_stmt = select(AITask).where(
@@ -196,6 +240,7 @@ class KaratAdminAnalyticsService:
         high_hint_sessions = 0
         high_latency_sessions = 0
         zero_code_run_coding = 0
+        ai_assisted_sessions = 0
 
         dim_sums: dict[str, float] = defaultdict(float)
         dim_counts: dict[str, int] = defaultdict(int)
@@ -242,6 +287,12 @@ class KaratAdminAnalyticsService:
                 high_latency_sessions += 1
             if (s.unlocked_part or 0) >= 1 and code_runs_by_session.get(s.id, 0) == 0:
                 zero_code_run_coding += 1
+            ai_tot, _, _ = compute_ai_assist_counts(
+                [(t.role, t.meta_json) for t in turns],
+                ai_code_snapshot_count=ai_code_snaps_by_session.get(s.id, 0),
+            )
+            if ai_tot > 0:
+                ai_assisted_sessions += 1
 
             # Funnel reach
             had_disc = any(t.phase == KaratPhase.DISCUSSION.value for t in turns) or s.phase != KaratPhase.LOBBY.value
@@ -471,6 +522,7 @@ class KaratAdminAnalyticsService:
             high_hint_sessions=high_hint_sessions,
             high_latency_sessions=high_latency_sessions,
             zero_code_run_coding_sessions=zero_code_run_coding,
+            ai_assisted_sessions=ai_assisted_sessions,
             funnel=funnel,
             dimension_averages=dimension_averages,
             domain_stats=domain_stats,
@@ -562,8 +614,10 @@ class KaratAdminAnalyticsService:
         eval_task_ids = [s.eval_task_id for s, _, _, _ in rows if s.eval_task_id]
         parent_ids = {s.parent_session_id for s, _, _, _ in rows if s.parent_session_id}
 
-        # Batch fetch turn stats, snapshot counts, eval tasks & parent UIDs
-        turn_stats: dict[int, dict[str, Any]] = defaultdict(lambda: {"count": 0, "latencies": []})
+        # Batch fetch turn stats, AI-assist audit markers, snapshot counts, eval tasks & parent UIDs
+        turn_stats: dict[int, dict[str, Any]] = defaultdict(
+            lambda: {"count": 0, "latencies": [], "audit_rows": []}
+        )
         if session_ids:
             t_rows = (
                 await db.execute(
@@ -571,16 +625,20 @@ class KaratAdminAnalyticsService:
                         KaratTranscriptTurn.session_id,
                         KaratTranscriptTurn.role,
                         KaratTranscriptTurn.latency_ms,
+                        KaratTranscriptTurn.meta_json,
                     ).where(KaratTranscriptTurn.session_id.in_(session_ids))
                 )
             ).all()
-            for sid, role, lat in t_rows:
+            for sid, role, lat, meta in t_rows:
                 if role in ("interviewer", "candidate"):
                     turn_stats[sid]["count"] += 1
                 if role == "interviewer" and (lat or 0) > 0:
                     turn_stats[sid]["latencies"].append(int(lat))
+                if role in ("candidate", "system_event") and meta:
+                    turn_stats[sid]["audit_rows"].append((role, meta))
 
         code_runs: dict[int, int] = defaultdict(int)
+        ai_code_snaps: dict[int, int] = defaultdict(int)
         if session_ids:
             s_rows = (
                 await db.execute(
@@ -592,6 +650,8 @@ class KaratAdminAnalyticsService:
             for sid, trig in s_rows:
                 if trig in ("run", "submit"):
                     code_runs[sid] += 1
+                elif trig == "ai_assist":
+                    ai_code_snaps[sid] += 1
 
         tasks_map: dict[str, AITask] = {}
         if eval_task_ids:
@@ -613,13 +673,19 @@ class KaratAdminAnalyticsService:
 
         all_items: list[KaratAdminSessionItem] = []
         for s, u, qs, ev in rows:
+            t_stat = turn_stats.get(s.id)
+            ai_total, ai_ans, ai_code = compute_ai_assist_counts(
+                (t_stat or {}).get("audit_rows") or [],
+                ai_code_snapshot_count=ai_code_snaps.get(s.id, 0),
+            )
             item = self._build_session_item(
                 s=s,
                 u=u,
                 qs=qs,
                 ev=ev,
-                turn_stat=turn_stats.get(s.id),
+                turn_stat=t_stat,
                 code_run_count=code_runs.get(s.id, 0),
+                ai_assist_counts=(ai_total, ai_ans, ai_code),
                 eval_task=tasks_map.get(s.eval_task_id) if s.eval_task_id else None,
                 parent_uid=parent_uid_map.get(s.parent_session_id) if s.parent_session_id else None,
                 now_utc=now_utc,
@@ -722,6 +788,11 @@ class KaratAdminAnalyticsService:
             "latencies": ai_lats,
         }
         code_run_count = sum(1 for sn in snapshots if sn.trigger_type in ("run", "submit"))
+        ai_code_snap_count = sum(1 for sn in snapshots if sn.trigger_type == "ai_assist")
+        ai_counts = compute_ai_assist_counts(
+            [(t.role, t.meta_json) for t in turns],
+            ai_code_snapshot_count=ai_code_snap_count,
+        )
         summary_item = self._build_session_item(
             s=s,
             u=u,
@@ -729,10 +800,20 @@ class KaratAdminAnalyticsService:
             ev=ev,
             turn_stat=turn_stat,
             code_run_count=code_run_count,
+            ai_assist_counts=ai_counts,
             eval_task=eval_task,
             parent_uid=parent_uid,
             now_utc=now_utc,
         )
+
+        # Build AI-assisted code reference index per part for tamper-resistant snapshot matching
+        ai_code_refs_by_part: dict[int, list[tuple[str, Optional[str]]]] = defaultdict(list)
+        for sn in snapshots:
+            if sn.trigger_type == "ai_assist":
+                _, q = _extract_snapshot_ai_meta(sn.test_details_json)
+                ai_code_refs_by_part[sn.part_number].append(
+                    (normalize_audit_text(sn.code), q)
+                )
 
         eval_payload = None
         if ev:
@@ -771,9 +852,16 @@ class KaratAdminAnalyticsService:
                     ctrl_action=((t.meta_json or {}).get("ctrl") or {}).get("action")
                     if isinstance(t.meta_json, dict)
                     else None,
+                    ai_assisted=bool((t.meta_json or {}).get("ai_assisted"))
+                    if isinstance(t.meta_json, dict)
+                    else False,
+                    ai_assist_quality=(t.meta_json or {}).get("ai_assist_quality")
+                    if isinstance(t.meta_json, dict)
+                    else None,
                     created_at=t.created_at,
                 )
                 for t in turns
+                if t.role != "system_event"
             ],
             code_snapshots=[
                 KaratAdminCodeSnapshot(
@@ -788,9 +876,14 @@ class KaratAdminAnalyticsService:
                     total_tests=sn.total_tests,
                     runtime_ms=sn.runtime_ms,
                     elapsed_seconds=sn.elapsed_seconds,
+                    ai_assisted=ai_snap_flag,
+                    ai_assist_quality=ai_snap_quality,
                     created_at=sn.created_at,
                 )
                 for sn in snapshots
+                for ai_snap_flag, ai_snap_quality in [
+                    _detect_snapshot_ai_assist(sn, ai_code_refs_by_part)
+                ]
             ],
         )
 
@@ -934,6 +1027,7 @@ class KaratAdminAnalyticsService:
         ev: KaratEvaluation | None,
         turn_stat: dict[str, Any] | None,
         code_run_count: int,
+        ai_assist_counts: tuple[int, int, int] = (0, 0, 0),
         eval_task: AITask | None,
         parent_uid: Optional[str],
         now_utc: datetime,
@@ -943,8 +1037,11 @@ class KaratAdminAnalyticsService:
         max_lat = max(lats) if lats else None
         stalled = _is_session_stalled(s, now_utc)
         eval_failed = bool(eval_task and eval_task.status == TaskStatus.FAILED)
+        ai_total, ai_ans, ai_code = ai_assist_counts
 
         flags: list[str] = []
+        if ai_total > 0:
+            flags.append("含AI辅助作答")
         if stalled:
             flags.append("疑似停滞")
         if eval_failed:
@@ -986,6 +1083,9 @@ class KaratAdminAnalyticsService:
             phase=s.phase,
             unlocked_part=int(s.unlocked_part or 0),
             hint_count=int(s.hint_count or 0),
+            ai_assist_count=ai_total,
+            ai_assist_answer_count=ai_ans,
+            ai_assist_code_count=ai_code,
             total_tokens=int(s.total_tokens or 0),
             turn_count=int((turn_stat or {}).get("count", 0)),
             code_run_count=code_run_count,

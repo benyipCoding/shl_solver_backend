@@ -90,6 +90,7 @@ class KaratAdminOverviewResponse(BaseModel):
     high_hint_sessions: int = 0
     high_latency_sessions: int = 0
     zero_code_run_coding_sessions: int = 0
+    ai_assisted_sessions: int = 0
     # Analytics Breakdowns
     funnel: list[KaratFunnelStep] = Field(default_factory=list)
     dimension_averages: dict[str, float] = Field(default_factory=dict)
@@ -119,6 +120,9 @@ class KaratAdminSessionItem(BaseModel):
     phase: str
     unlocked_part: int
     hint_count: int
+    ai_assist_count: int = 0
+    ai_assist_answer_count: int = 0
+    ai_assist_code_count: int = 0
     total_tokens: int
     turn_count: int
     code_run_count: int
@@ -156,6 +160,8 @@ class KaratAdminTranscriptTurn(BaseModel):
     latency_ms: int = 0
     token_count: int = 0
     ctrl_action: Optional[str] = None
+    ai_assisted: bool = False
+    ai_assist_quality: Optional[str] = None
     created_at: Optional[datetime] = None
 
 
@@ -171,6 +177,8 @@ class KaratAdminCodeSnapshot(BaseModel):
     total_tests: int = 0
     runtime_ms: int = 0
     elapsed_seconds: int = 0
+    ai_assisted: bool = False
+    ai_assist_quality: Optional[str] = None
     created_at: Optional[datetime] = None
 
 

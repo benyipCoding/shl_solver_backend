@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 import json
 import logging
 import re
@@ -63,6 +64,60 @@ SENTENCE_BOUNDARY_RE = re.compile(r"(?:(?<=[.!?])\s+(?=[A-Z\"'\(\d])|(?<=[。！
 
 def _sse_frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def normalize_audit_text(text: str) -> str:
+    """Normalize prose or code for tamper-resistant AI-assist matching."""
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
+def match_recent_ai_assist_answer(
+    transcript: str, recent_metas: list[dict[str, Any]]
+) -> tuple[bool, str | None]:
+    """Detect whether a candidate turn matches or heavily reuses a recent AI-assisted answer."""
+    norm_t = normalize_audit_text(transcript)
+    if not norm_t:
+        return False, None
+    for meta in recent_metas:
+        if not isinstance(meta, dict):
+            continue
+        gen_text = str(meta.get("generated_text") or "")
+        norm_g = normalize_audit_text(gen_text)
+        if not norm_g:
+            continue
+        quality = str(meta.get("quality") or "") or None
+        if norm_t == norm_g:
+            return True, quality
+        if min(len(norm_t), len(norm_g)) >= 12:
+            if norm_t in norm_g or norm_g in norm_t:
+                return True, quality
+            if SequenceMatcher(None, norm_t, norm_g).ratio() >= 0.65:
+                return True, quality
+    return False, None
+
+
+def compute_ai_assist_counts(
+    turn_rows: list[tuple[str, dict[str, Any] | None]],
+    ai_code_snapshot_count: int = 0,
+) -> tuple[int, int, int]:
+    """Return (total, answer_count, code_count) without double-counting generate+send."""
+    answer_events = 0
+    flagged_cand_turns = 0
+    code_events = 0
+    for role, meta in turn_rows:
+        if not isinstance(meta, dict):
+            continue
+        if role == "system_event" and meta.get("ai_assist"):
+            action = meta.get("action")
+            if action == "answer":
+                answer_events += 1
+            elif action == "code":
+                code_events += 1
+        elif role == "candidate" and meta.get("ai_assisted"):
+            flagged_cand_turns += 1
+    answer_count = max(answer_events, flagged_cand_turns)
+    code_count = max(code_events, ai_code_snapshot_count)
+    return answer_count + code_count, answer_count, code_count
 
 
 def parse_control_footer(raw_text: str) -> tuple[str, dict[str, Any]]:
@@ -407,6 +462,12 @@ class KaratOrchestratorService:
                     text=t.text,
                     hint_level=t.hint_level,
                     elapsed_seconds=t.elapsed_seconds,
+                    ai_assisted=bool((t.meta_json or {}).get("ai_assisted"))
+                    if isinstance(t.meta_json, dict)
+                    else False,
+                    ai_assist_quality=(t.meta_json or {}).get("ai_assist_quality")
+                    if isinstance(t.meta_json, dict)
+                    else None,
                     created_at=t.created_at,
                 )
                 for t in turns
@@ -486,6 +547,11 @@ class KaratOrchestratorService:
             code=payload.code,
             stdout=result.stdout,
             stderr=result.stderr,
+            test_details_json=(
+                [{"_ai_meta": True, "ai_assisted": True, "ai_assist_quality": payload.ai_assist_quality}]
+                if payload.ai_assisted
+                else None
+            ),
             runtime_ms=result.runtime_ms,
             elapsed_seconds=payload.elapsed_seconds,
         )
@@ -522,6 +588,15 @@ class KaratOrchestratorService:
         session.latest_code_by_part = code_map
         session.language = payload.language
 
+        details_payload = [c.model_dump() for c in result.cases]
+        if payload.ai_assisted:
+            details_payload.append(
+                {
+                    "_ai_meta": True,
+                    "ai_assisted": True,
+                    "ai_assist_quality": payload.ai_assist_quality,
+                }
+            )
         snap = KaratCodeSnapshot(
             session_id=session.id,
             part_number=payload.part_number,
@@ -532,7 +607,7 @@ class KaratOrchestratorService:
             stderr=result.stderr,
             passed_tests=result.passed_tests,
             total_tests=result.total_tests,
-            test_details_json=[c.model_dump() for c in result.cases],
+            test_details_json=details_payload,
             runtime_ms=result.runtime_ms,
             elapsed_seconds=payload.elapsed_seconds,
         )
@@ -568,6 +643,44 @@ class KaratOrchestratorService:
             ).all()
             parent_uid_map = {pid: puid for pid, puid in p_rows}
 
+        session_ids = [s.id for s, _, _ in rows]
+        ai_assist_count_map: dict[int, int] = {}
+        if session_ids:
+            turn_rows_by_sid: dict[int, list[tuple[str, dict[str, Any] | None]]] = {}
+            t_rows = (
+                await db.execute(
+                    select(
+                        KaratTranscriptTurn.session_id,
+                        KaratTranscriptTurn.role,
+                        KaratTranscriptTurn.meta_json,
+                    ).where(
+                        KaratTranscriptTurn.session_id.in_(session_ids),
+                        KaratTranscriptTurn.role.in_(["candidate", "system_event"]),
+                    )
+                )
+            ).all()
+            for sid, role, meta in t_rows:
+                turn_rows_by_sid.setdefault(sid, []).append((role, meta))
+
+            ai_code_snaps: dict[int, int] = {}
+            sn_rows = (
+                await db.execute(
+                    select(KaratCodeSnapshot.session_id).where(
+                        KaratCodeSnapshot.session_id.in_(session_ids),
+                        KaratCodeSnapshot.trigger_type == "ai_assist",
+                    )
+                )
+            ).scalars().all()
+            for sid in sn_rows:
+                ai_code_snaps[sid] = ai_code_snaps.get(sid, 0) + 1
+
+            for sid in session_ids:
+                total_ai, _, _ = compute_ai_assist_counts(
+                    turn_rows_by_sid.get(sid, []),
+                    ai_code_snapshot_count=ai_code_snaps.get(sid, 0),
+                )
+                ai_assist_count_map[sid] = total_ai
+
         items: list[KaratHistoryItem] = []
         for s, title, ev in rows:
             items.append(
@@ -582,6 +695,7 @@ class KaratOrchestratorService:
                     language=s.language,
                     phase=s.phase,
                     hint_count=s.hint_count,
+                    ai_assist_count=ai_assist_count_map.get(s.id, 0),
                     karat_recommendation=ev.karat_recommendation if ev else None,
                     overall_score=ev.overall_score if ev else None,
                     parent_session_uid=parent_uid_map.get(s.parent_session_id)
@@ -628,6 +742,8 @@ class KaratOrchestratorService:
         last_run_summary: str | None,
         client_ip: str,
         request_path: str,
+        ai_assisted: bool = False,
+        ai_assist_quality: str | None = None,
     ) -> AsyncGenerator[str, None]:
         t_start = time.perf_counter()
         async with db_client.async_session() as db:
@@ -681,6 +797,38 @@ class KaratOrchestratorService:
                 yield _sse_frame("done", {"status": "empty"})
                 return
 
+            # Server-side tamper-resistant AI-assist detection (catches paste/edit after "填入输入框")
+            resolved_ai_assisted = bool(ai_assisted)
+            resolved_ai_quality = (ai_assist_quality or "").strip() or None
+            if not resolved_ai_assisted or not resolved_ai_quality:
+                recent_ev_stmt = (
+                    select(KaratTranscriptTurn.meta_json)
+                    .where(
+                        KaratTranscriptTurn.session_id == session.id,
+                        KaratTranscriptTurn.role == "system_event",
+                    )
+                    .order_by(desc(KaratTranscriptTurn.seq))
+                    .limit(6)
+                )
+                recent_metas = [
+                    m
+                    for m in (await db.execute(recent_ev_stmt)).scalars().all()
+                    if isinstance(m, dict) and m.get("ai_assist") and m.get("action") == "answer"
+                ]
+                matched, matched_quality = match_recent_ai_assist_answer(
+                    transcript, recent_metas
+                )
+                if matched:
+                    resolved_ai_assisted = True
+                    if not resolved_ai_quality and matched_quality:
+                        resolved_ai_quality = matched_quality
+
+            cand_meta: dict[str, Any] | None = None
+            if resolved_ai_assisted:
+                cand_meta = {"ai_assisted": True}
+                if resolved_ai_quality:
+                    cand_meta["ai_assist_quality"] = resolved_ai_quality
+
             candidate_seq = await self._next_seq(db, session.id)
             cand_turn = KaratTranscriptTurn(
                 session_id=session.id,
@@ -690,6 +838,7 @@ class KaratOrchestratorService:
                 text=transcript,
                 elapsed_seconds=elapsed,
                 token_count=stt_tokens,
+                meta_json=cand_meta,
             )
             db.add(cand_turn)
             await db.commit()
@@ -701,6 +850,8 @@ class KaratOrchestratorService:
                     "text": transcript,
                     "phase": session.phase,
                     "elapsed_seconds": elapsed,
+                    "ai_assisted": resolved_ai_assisted,
+                    "ai_assist_quality": resolved_ai_quality,
                 },
             )
 

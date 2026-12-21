@@ -32,7 +32,7 @@ from app.core.karat_models import (
     KARAT_TEMPLATES,
 )
 from app.core.shl_models import SHL_MODELS
-from app.depends.jwt_guard import verify_karat_autopilot_user, verify_user
+from app.depends.jwt_guard import verify_user
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import KaratCodeSnapshot, KaratPhase, KaratSession
 from app.schemas.karat import (
@@ -260,6 +260,8 @@ async def karat_voice_turn(
     language: Optional[str] = Form(default=None),
     part_number: Optional[int] = Form(default=None),
     last_run_summary: Optional[str] = Form(default=None),
+    ai_assisted: Optional[str] = Form(default=None),
+    ai_assist_quality: Optional[str] = Form(default=None),
 ):
     """Receive candidate voice (or fallback text) + live code state and stream SSE interviewer reply + MP3 chunks."""
     user_id = request.state.user.id
@@ -267,6 +269,7 @@ async def karat_voice_turn(
     audio_bytes = await audio.read() if audio is not None else None
     audio_mime = audio.content_type if audio is not None else None
     audio_filename = audio.filename if audio is not None else None
+    ai_assisted_flag = str(ai_assisted or "").strip().lower() in ("1", "true", "yes")
 
     generator = karat_orchestrator_service.stream_candidate_turn(
         session_uid=session_uid,
@@ -279,6 +282,8 @@ async def karat_voice_turn(
         language=language,
         part_number=part_number,
         last_run_summary=last_run_summary,
+        ai_assisted=ai_assisted_flag,
+        ai_assist_quality=(ai_assist_quality or "").strip() or None,
         client_ip=client_ip,
         request_path=request.url.path,
     )
@@ -577,7 +582,6 @@ async def speak_karat_debrief_sample(
 @router.post(
     "/sessions/{session_uid}/admin/autopilot",
     response_model=APIResponse[KaratAdminAutopilotResponse],
-    dependencies=[Depends(verify_karat_autopilot_user)],
 )
 async def admin_karat_autopilot(
     session_uid: str,
@@ -585,7 +589,7 @@ async def admin_karat_autopilot(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    """Authorized QA Autopilot ("直通车"): generate 3-tier candidate answer or code."""
+    """AI-Assisted Practice Answer/Code Generator (open to all logged-in users with audit tagging)."""
     user_id = request.state.user.id
     client_ip = getattr(
         request.state, "real_ip", request.client.host if request.client else "127.0.0.1"

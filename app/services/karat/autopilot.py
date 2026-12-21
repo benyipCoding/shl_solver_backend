@@ -8,15 +8,21 @@ to synthesize realistic candidate replies or code at 3 selectable quality tiers:
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.karat_models import DEFAULT_KARAT_INTERVIEWER_MODEL
-from app.models.karat import KaratQuestionSet, KaratSession, KaratTranscriptTurn
+from app.models.karat import (
+    KaratCodeSnapshot,
+    KaratQuestionSet,
+    KaratSession,
+    KaratTranscriptTurn,
+)
 from app.schemas.karat import (
     KaratAdminAutopilotPayload,
     KaratAdminAutopilotResponse,
@@ -94,7 +100,7 @@ async def generate_admin_autopilot_response(
     if not session:
         raise LookupError("Karat session not found")
     if session.user_id != user_id:
-        raise PermissionError("只能对自己的测试场次使用超管直通车")
+        raise PermissionError("只能对自己的模拟考场次使用 AI 辅助答题")
 
     qset = (
         await db.execute(
@@ -120,6 +126,25 @@ async def generate_admin_autopilot_response(
         for t in turns[-8:]
         if t.role in ("interviewer", "candidate")
     ]
+
+    # Compute elapsed seconds for immutable audit trail records
+    elapsed_seconds = 0
+    if session.started_at:
+        started_at = (
+            session.started_at.replace(tzinfo=timezone.utc)
+            if session.started_at.tzinfo is None
+            else session.started_at
+        )
+        elapsed_seconds = max(
+            0, int((datetime.now(timezone.utc) - started_at).total_seconds())
+        )
+    max_seq = (
+        await db.scalar(
+            select(func.max(KaratTranscriptTurn.seq)).where(
+                KaratTranscriptTurn.session_id == session.id
+            )
+        )
+    ) or 0
 
     if payload.action == "code":
         if session.unlocked_part < 1:
@@ -163,6 +188,41 @@ async def generate_admin_autopilot_response(
             raise RuntimeError("AI 未返回有效代码，请重试")
         answer_text = str(raw_json.get("answer_text") or "").strip() or None
         explanation = str(raw_json.get("explanation") or "").strip()
+
+        # Persist tamper-proof server-side AI-assisted code snapshot & audit event
+        db.add(
+            KaratCodeSnapshot(
+                session_id=session.id,
+                part_number=part_num,
+                language=lang,
+                trigger_type="ai_assist",
+                code=code,
+                stdout=f"[AI辅助生成代码 · 档位: {payload.quality}] {explanation}".strip(),
+                stderr="",
+                test_details_json=[
+                    {"ai_assisted": True, "ai_assist_quality": payload.quality}
+                ],
+                elapsed_seconds=elapsed_seconds,
+            )
+        )
+        db.add(
+            KaratTranscriptTurn(
+                session_id=session.id,
+                seq=max_seq + 1,
+                role="system_event",
+                phase=session.phase,
+                text=f"[AI_ASSIST_CODE] Part {part_num} ({lang}, quality={payload.quality})",
+                elapsed_seconds=elapsed_seconds,
+                token_count=tokens,
+                meta_json={
+                    "ai_assist": True,
+                    "action": "code",
+                    "part_number": part_num,
+                    "language": lang,
+                    "quality": payload.quality,
+                },
+            )
+        )
     else:
         phase = session.phase
         phase_context: dict[str, Any] = {
@@ -215,6 +275,25 @@ async def generate_admin_autopilot_response(
             raise RuntimeError("AI 未返回有效回答，请重试")
         code = None
         explanation = str(raw_json.get("explanation") or "").strip()
+
+        # Persist server-side AI-assisted answer audit record (cannot be stripped client-side)
+        db.add(
+            KaratTranscriptTurn(
+                session_id=session.id,
+                seq=max_seq + 1,
+                role="system_event",
+                phase=session.phase,
+                text=f"[AI_ASSIST_ANSWER] quality={payload.quality}",
+                elapsed_seconds=elapsed_seconds,
+                token_count=tokens,
+                meta_json={
+                    "ai_assist": True,
+                    "action": "answer",
+                    "quality": payload.quality,
+                    "generated_text": answer_text,
+                },
+            )
+        )
 
     session.total_tokens = (session.total_tokens or 0) + tokens
     await db.commit()
