@@ -165,13 +165,24 @@ class KaratParserAndCalibrationTest(unittest.TestCase):
         )
 
     def test_all_seed_blueprints_validate_cleanly(self):
+        from app.services.karat.seed_questions import _merge_zh_overlay
+
         all_seeds = get_all_seed_question_sets()
-        self.assertGreaterEqual(len(all_seeds), 14)
+        self.assertEqual(len(all_seeds), 48)
         domains = {item["domain"] for item in all_seeds}
         self.assertEqual(domains, {"backend", "frontend", "data", "devops", "qa", "ml_ai"})
         for item in all_seeds:
-            bp = KaratBlueprint.model_validate(item["blueprint"])
-            self.assertGreaterEqual(len(bp.discussion_questions), 2)
+            merged_bp = _merge_zh_overlay(item["slug"], item["blueprint"])
+            bp = KaratBlueprint.model_validate(merged_bp)
+            self.assertGreaterEqual(
+                len(bp.discussion_questions),
+                3,
+                f"Seed {item['slug']} has fewer than 3 discussion questions",
+            )
+            for dq in bp.discussion_questions:
+                self.assertTrue(dq.topic.strip() and dq.topic_zh.strip(), f"Missing bilingual topic in {item['slug']} {dq.id}")
+                self.assertTrue(dq.prompt_en.strip() and dq.prompt_zh.strip(), f"Missing bilingual prompt in {item['slug']} {dq.id}")
+                self.assertGreaterEqual(len(dq.key_points), 2, f"Too few key_points in {item['slug']} {dq.id}")
             self.assertEqual(len(bp.coding_parts), 3)
 
 
@@ -1365,6 +1376,381 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(next_detail.question_set_id, first_qset_id)
+
+    async def test_coding_part_count_templates_visible_tests_and_no_complexity_prompts(self):
+        from app.prompts.karat_interviewer import (
+            build_interviewer_context_block,
+            get_interviewer_system_prompt,
+        )
+        from app.schemas.karat import SessionEventPayload
+        from app.services.karat.evaluator import _calibrate_recommendation
+
+        # 1. Default payload creates 1-coding-part session (coding_1) with >= 3 discussion questions
+        default_payload = CreateKaratSessionPayload(
+            domain="backend",
+            level="mid",
+            interview_language="zh",
+            mode="practice",
+            coding_style="greenfield",
+            language="python",
+        )
+        self.assertEqual(default_payload.template_type, "coding_1")
+        s1 = await self.orchestrator.create_session(self.db, user_id=1, payload=default_payload)
+        self.assertEqual(s1.template_type, "coding_1")
+        self.assertEqual(s1.total_parts, 1)
+        self.assertGreaterEqual(s1.total_discussions, 3)
+        self.assertEqual(list(s1.latest_code_by_part.keys()), ["1"])
+
+        # Unlock Part 1 via Q1 -> Q2 -> Q3 discussion progression
+        started_s1 = await self.orchestrator.start_session(self.db, s1.session_uid, user_id=1)
+        self.assertEqual(started_s1.phase, KaratPhase.DISCUSSION.value)
+        self.assertEqual(started_s1.discussion_index, 0)
+        row_s1 = self.session.scalars(
+            select(KaratSession).where(KaratSession.session_uid == s1.session_uid)
+        ).first()
+        qset_s1 = await self.db.get(KaratQuestionSet, row_s1.question_set_id)
+        bp_s1 = KaratBlueprint.model_validate(qset_s1.blueprint_json)
+
+        ctx_dq1 = build_interviewer_context_block(
+            domain="backend",
+            level="mid",
+            mode="practice",
+            phase="DISCUSSION",
+            elapsed_seconds=60,
+            duration_seconds=2700,
+            unlocked_part=0,
+            discussion_index=0,
+            blueprint=qset_s1.blueprint_json,
+            language="python",
+            interview_language="zh",
+            max_coding_parts=1,
+        )
+        self.assertIn("DO NOT emit ENTER_CODING yet", ctx_dq1)
+
+        self.orchestrator._apply_control_action(row_s1, bp_s1, "ADVANCE_DISCUSSION")
+        self.assertEqual(row_s1.discussion_index, 1)
+        self.assertEqual(row_s1.phase, KaratPhase.DISCUSSION.value)
+        self.orchestrator._apply_control_action(row_s1, bp_s1, "ADVANCE_DISCUSSION")
+        self.assertEqual(row_s1.discussion_index, 2)
+        self.assertEqual(row_s1.phase, KaratPhase.DISCUSSION.value)
+        self.orchestrator._apply_control_action(row_s1, bp_s1, "ADVANCE_DISCUSSION")
+        self.assertEqual(row_s1.phase, KaratPhase.CODING_P1.value)
+        self.assertEqual(row_s1.unlocked_part, 1)
+        await self.db.commit()
+        p1_detail = await self.orchestrator.get_session_detail(self.db, s1.session_uid, user_id=1)
+        self.assertEqual(p1_detail.unlocked_part, 1)
+        self.assertEqual(len(p1_detail.unlocked_parts), 1)
+        p1_view = p1_detail.unlocked_parts[0]
+        self.assertGreater(len(p1_view.visible_tests), 0)
+        self.assertTrue(bool(p1_view.entry_function.get("python")))
+        self.assertIsNotNone(p1_view.visible_tests[0].expected)
+
+        # In 1-part template, UNLOCK_NEXT_PART from Part 1 transitions directly to WRAP_UP!
+        note = self.orchestrator._apply_control_action(row_s1, bp_s1, "UNLOCK_NEXT_PART")
+        self.assertEqual(row_s1.phase, KaratPhase.WRAP_UP.value)
+        self.assertEqual(row_s1.unlocked_part, 1)
+        self.assertIn("wrap-up", note.lower())
+
+        # 2. 2-part template (coding_2) progresses Part 1 -> Part 2 -> WRAP_UP
+        s2 = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="coding_2",
+                interview_language="en",
+                mode="practice",
+                coding_style="greenfield",
+                language="python",
+            ),
+        )
+        self.assertEqual(s2.total_parts, 2)
+        self.assertEqual(sorted(s2.latest_code_by_part.keys()), ["1", "2"])
+        row_s2 = self.session.scalars(
+            select(KaratSession).where(KaratSession.session_uid == s2.session_uid)
+        ).first()
+        qset_s2 = await self.db.get(KaratQuestionSet, row_s2.question_set_id)
+        bp_s2 = KaratBlueprint.model_validate(qset_s2.blueprint_json)
+        self.orchestrator._apply_control_action(row_s2, bp_s2, "ENTER_CODING")
+        self.orchestrator._apply_control_action(row_s2, bp_s2, "UNLOCK_NEXT_PART")
+        self.assertEqual(row_s2.unlocked_part, 2)
+        self.assertEqual(row_s2.phase, KaratPhase.CODING_P2.value)
+        self.orchestrator._apply_control_action(row_s2, bp_s2, "UNLOCK_NEXT_PART")
+        self.assertEqual(row_s2.phase, KaratPhase.WRAP_UP.value)
+
+        # 3. Single-part calibration allows Fast Track without requiring Part 2
+        rec_ok = _calibrate_recommendation(
+            "Fast Track",
+            {"1": {"attempted": True, "sandbox_verified": True, "hidden_passed": 3, "hidden_total": 3}},
+            candidate_turn_count=4,
+            hint_count=0,
+            total_parts=1,
+        )
+        self.assertEqual(rec_ok, "Fast Track")
+        rec_partial = _calibrate_recommendation(
+            "Fast Track",
+            {"1": {"attempted": True, "sandbox_verified": True, "hidden_passed": 2, "hidden_total": 3}},
+            candidate_turn_count=4,
+            hint_count=0,
+            total_parts=1,
+        )
+        self.assertEqual(rec_partial, "Invite to Next Round")
+
+        # 4. Interviewer prompts & PART_SUBMITTED directives do NOT ask time/space complexity
+        self.assertIn("绝对不要向候选人追问时间复杂度", get_interviewer_system_prompt("zh"))
+        self.assertIn("NEVER ask the candidate to calculate or state Big-O", get_interviewer_system_prompt("en"))
+        ctx_1 = build_interviewer_context_block(
+            domain="backend",
+            level="mid",
+            mode="practice",
+            phase="CODING_P1",
+            elapsed_seconds=120,
+            duration_seconds=2700,
+            unlocked_part=1,
+            discussion_index=0,
+            blueprint=qset_s1.blueprint_json,
+            language="python",
+            interview_language="zh",
+            max_coding_parts=1,
+        )
+        self.assertNotIn("Expected Complexity", ctx_1)
+        self.assertIn("FINAL Coding Part (1/1)", ctx_1)
+
+        row_s1.phase = KaratPhase.CODING_P1.value
+        row_s1.unlocked_part = 1
+        dir_final = self.orchestrator._build_event_directive(
+            row_s1,
+            bp_s1,
+            SessionEventPayload(
+                event_type="PART_SUBMITTED", part_number=1, passed_tests=2, total_tests=2
+            ),
+            "",
+        )
+        self.assertIn("WRAP_UP", dir_final)
+        self.assertIn("不需要追问时间/空间复杂度", dir_final)
+
+        row_s2.phase = KaratPhase.CODING_P1.value
+        row_s2.unlocked_part = 1
+        dir_next = self.orchestrator._build_event_directive(
+            row_s2,
+            bp_s2,
+            SessionEventPayload(
+                event_type="PART_SUBMITTED", part_number=1, passed_tests=2, total_tests=2
+            ),
+            "",
+        )
+        self.assertIn("UNLOCK_NEXT_PART", dir_next)
+        self.assertIn("do NOT ask for time or space complexity", dir_next)
+
+    async def test_cross_randomized_combos_and_discussion_pool_anti_repeat(self):
+        from app.services.karat.session_planner import resolve_session_blueprint
+
+        # Pick ONE specific backend mid question set that has Part 1, 2, 3 + debug variants
+        target_qset = self.session.scalars(
+            select(KaratQuestionSet).where(KaratQuestionSet.slug == "backend-cache-ttl-mid")
+        ).first()
+        self.assertIsNotNone(target_qset)
+
+        # 1. Replay the EXACT SAME question set 6 times with coding_1 + coding_style="random":
+        #    MUST produce all 6 unique (source_part_number, coding_style) combinations!
+        seen_combos: set[tuple[int, str]] = set()
+        dq_topics_by_run: list[set[str]] = []
+        drawn_p2_or_p3_detail = None
+
+        for _ in range(6):
+            detail = await self.orchestrator.create_session(
+                self.db,
+                user_id=1,
+                payload=CreateKaratSessionPayload(
+                    domain="backend",
+                    level="mid",
+                    template_type="coding_1",
+                    interview_language="zh",
+                    mode="practice",
+                    coding_style="random",
+                    language="python",
+                    question_set_id=target_qset.id,
+                ),
+            )
+            self.assertEqual(detail.total_parts, 1)
+            self.assertEqual(detail.total_discussions, 3)
+
+            s_row = self.session.scalars(
+                select(KaratSession).where(KaratSession.session_uid == detail.session_uid)
+            ).first()
+            self.assertIsNotNone(s_row.session_plan_json)
+            selected_parts = s_row.session_plan_json["selected_part_numbers"]
+            self.assertEqual(len(selected_parts), 1)
+            src_part = selected_parts[0]
+            seen_combos.add((src_part, detail.coding_style))
+
+            resolved_bp, _ = resolve_session_blueprint(s_row, target_qset)
+            self.assertEqual(len(resolved_bp.coding_parts), 1)
+            self.assertEqual(resolved_bp.coding_parts[0].part_number, 1)
+            self.assertEqual(len(resolved_bp.discussion_questions), 3)
+            dq_topics_by_run.append({dq.topic for dq in resolved_bp.discussion_questions})
+
+            # Unlock Part 1 to inspect PublicCodingPartView
+            self.orchestrator._apply_control_action(s_row, resolved_bp, "ENTER_CODING")
+            await self.db.commit()
+            unlocked = await self.orchestrator.get_session_detail(self.db, detail.session_uid, user_id=1)
+            p_view = unlocked.unlocked_parts[0]
+            self.assertEqual(p_view.part_number, 1)
+            self.assertEqual(p_view.source_part_number, src_part)
+            if src_part > 1 and drawn_p2_or_p3_detail is None:
+                drawn_p2_or_p3_detail = (src_part, p_view, unlocked)
+
+        self.assertEqual(
+            seen_combos,
+            {
+                (1, "greenfield"),
+                (1, "debug_modify"),
+                (2, "greenfield"),
+                (2, "debug_modify"),
+                (3, "greenfield"),
+                (3, "debug_modify"),
+            },
+        )
+
+        # 2. Standalone Part 2/3 attaches Part 1 shared_context_markdown & correct starter code!
+        self.assertIsNotNone(drawn_p2_or_p3_detail)
+        src_part, p_view, unlocked = drawn_p2_or_p3_detail
+        self.assertTrue(bool(p_view.shared_context_markdown))
+        if src_part == 2:
+            # backend-cache-ttl-mid P2 explicitly references Part 1 -> auto_open must be True
+            self.assertTrue(p_view.shared_context_auto_open)
+            self.assertEqual(p_view.entry_function.get("python"), "simulate_lru_ttl_cache")
+
+        # 3. Cross-set discussion mixing: first 2 runs on the exact same set must have ZERO topic overlap!
+        self.assertEqual(len(dq_topics_by_run[0] & dq_topics_by_run[1]), 0)
+        # Across 6 runs, at least 12 distinct discussion topics drawn from the backend mid pool!
+        all_topics = set().union(*dq_topics_by_run)
+        self.assertGreaterEqual(len(all_topics), 12)
+
+        # 4. Legacy session (session_plan_json=None) resolves seamlessly
+        legacy_row = self.session.scalars(
+            select(KaratSession).where(KaratSession.question_set_id == target_qset.id)
+        ).first()
+        legacy_row.session_plan_json = None
+        legacy_bp, legacy_meta = resolve_session_blueprint(legacy_row, target_qset)
+        self.assertEqual(len(legacy_bp.coding_parts), 1)
+        self.assertEqual(legacy_meta[1]["source_part_number"], 1)
+
+    async def test_share_link_lifecycle_privacy_and_superadmin_report_export(self):
+        from app.models.karat import KaratEvaluation
+        from app.models.user import User
+        from app.services.karat.evaluator import (
+            enable_session_share,
+            get_evaluation_report,
+            get_shared_evaluation_report,
+            revoke_session_share,
+        )
+
+        # Ensure owner user exists in test sqlite DB
+        owner = self.session.get(User, 1)
+        if not owner:
+            owner = User(
+                id=1,
+                username="alice_dev",
+                email="alice_private@example.com",
+                hashed_password="x",
+            )
+            self.session.add(owner)
+            self.session.commit()
+        owner_username = owner.username
+        owner_email = owner.email
+
+        detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="coding_1",
+                interview_language="zh",
+                mode="practice",
+                language="python",
+            ),
+        )
+        s_row = self.session.scalars(
+            select(KaratSession).where(KaratSession.session_uid == detail.session_uid)
+        ).first()
+
+        # 1. Cannot share before evaluation exists
+        with self.assertRaises(ValueError):
+            await enable_session_share(self.db, detail.session_uid, user_id=1)
+
+        # Seed a completed evaluation record
+        s_row.phase = KaratPhase.COMPLETED.value
+        self.session.add(
+            KaratEvaluation(
+                session_id=s_row.id,
+                karat_recommendation="Invite to Next Round",
+                overall_score=84.5,
+                dimension_scores_json={
+                    "problem_solving": 3.4,
+                    "working_code": 3.6,
+                    "complexity_analysis": 3.2,
+                    "autonomy_pacing": 3.5,
+                    "english_communication": 3.3,
+                },
+                part_breakdown_json=[],
+                hidden_test_summary_json={},
+                english_diagnostics_json={
+                    "fluency_summary": "Clear spoken structure.",
+                    "vocabulary_feedback": "Good engineering terminology.",
+                    "speaking_upgrades": [],
+                    "reading_misses": [],
+                },
+                debrief_json={"pacing_diagnosis": "Good pacing.", "discussion_reviews": [], "next_attempt_plan": []},
+                debrief_chat_json=[{"role": "user", "content": "private coach chat"}],
+                executive_summary="Solid mid-level backend performance.",
+                evaluator_model="gpt-6.2-sol",
+            )
+        )
+        self.session.commit()
+
+        # 2. Another non-admin user cannot share or read owner's report
+        with self.assertRaises(PermissionError):
+            await enable_session_share(self.db, detail.session_uid, user_id=999)
+        with self.assertRaises(PermissionError):
+            await get_evaluation_report(self.db, detail.session_uid, user_id=999)
+
+        # 3. Owner enables share (idempotent token) & public viewer loads privacy-safe shared report
+        st1 = await enable_session_share(self.db, detail.session_uid, user_id=1)
+        self.assertTrue(st1.is_shared)
+        self.assertTrue(bool(st1.share_token))
+        st2 = await enable_session_share(self.db, detail.session_uid, user_id=1)
+        self.assertEqual(st1.share_token, st2.share_token)
+
+        shared = await get_shared_evaluation_report(self.db, st1.share_token)
+        self.assertEqual(shared.candidate_name, owner_username)
+        self.assertEqual(shared.karat_recommendation, "Invite to Next Round")
+        self.assertEqual(shared.overall_score, 84.5)
+        # Ensure private fields (email, debrief_chat, evaluator_model) are NOT exposed on KaratSharedReport
+        dumped = shared.model_dump(mode="json")
+        self.assertNotIn("email", dumped)
+        self.assertNotIn("debrief_chat", dumped)
+        self.assertNotIn("evaluator_model", dumped)
+        if owner_email:
+            self.assertNotIn(owner_email, json.dumps(dumped))
+
+        # 4. Revoking immediately invalidates the old share link
+        revoked = await revoke_session_share(self.db, detail.session_uid, user_id=1)
+        self.assertFalse(revoked.is_shared)
+        with self.assertRaises(LookupError):
+            await get_shared_evaluation_report(self.db, st1.share_token)
+
+        # 5. Superadmin (is_admin=True / allow_admin=True) can export report & manage share for ANY user
+        admin_report = await get_evaluation_report(self.db, detail.session_uid, allow_admin=True)
+        self.assertIsNotNone(admin_report)
+        self.assertFalse(admin_report.is_shared)
+        admin_share = await enable_session_share(self.db, detail.session_uid, is_admin=True)
+        self.assertTrue(admin_share.is_shared)
+        self.assertNotEqual(admin_share.share_token, st1.share_token)
+        admin_revoked = await revoke_session_share(self.db, detail.session_uid, is_admin=True)
+        self.assertFalse(admin_revoked.is_shared)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,10 @@ from app.schemas.admin import (
     AdminWalletDeductRequest,
     AdminWalletDeductResponse,
 )
+from app.schemas.karat import (
+    KaratEvaluationReport,
+    KaratShareStatusResponse,
+)
 from app.schemas.karat_admin import (
     KaratAdminOverviewResponse,
     KaratAdminQuestionSetItem,
@@ -35,6 +39,11 @@ from app.schemas.karat_admin import (
 from app.schemas.response import APIResponse
 from app.services.admin import admin_service
 from app.services.karat.admin_analytics import karat_admin_analytics_service
+from app.services.karat.evaluator import (
+    enable_session_share,
+    get_evaluation_report,
+    revoke_session_share,
+)
 from app.services.wallet_service import wallet_service
 from app.services.fxcm_market_sync import (
     fxcm_market_sync_scheduler,
@@ -499,5 +508,57 @@ async def update_admin_karat_question_set(
             verification_status=payload.verification_status,
         )
         return APIResponse(message="题组状态已更新", data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+
+
+@router.get(
+    "/karat/sessions/{session_uid}/report",
+    response_model=APIResponse[KaratEvaluationReport],
+    summary="超管获取任意 Karat 场次的完整评估报告（用于导出 PDF / Markdown）",
+)
+async def get_admin_karat_session_report(
+    session_uid: str,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        report = await get_evaluation_report(db, session_uid, allow_admin=True)
+        if report is None:
+            return APIResponse(code=404, message="该场次尚未生成评估报告")
+        return APIResponse(data=report)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+
+
+@router.post(
+    "/karat/sessions/{session_uid}/share",
+    response_model=APIResponse[KaratShareStatusResponse],
+    summary="超管开启或获取指定 Karat 场次的只读分享链接",
+)
+async def enable_admin_karat_session_share(
+    session_uid: str,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await enable_session_share(db, session_uid, is_admin=True)
+        return APIResponse(message="已开启公开只读分享链接", data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+    except ValueError as exc:
+        return APIResponse(code=400, message=str(exc))
+
+
+@router.delete(
+    "/karat/sessions/{session_uid}/share",
+    response_model=APIResponse[KaratShareStatusResponse],
+    summary="超管关闭并吊销指定 Karat 场次的只读分享链接",
+)
+async def revoke_admin_karat_session_share(
+    session_uid: str,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await revoke_session_share(db, session_uid, is_admin=True)
+        return APIResponse(message="已关闭分享链接", data=data)
     except LookupError as exc:
         return APIResponse(code=404, message=str(exc))

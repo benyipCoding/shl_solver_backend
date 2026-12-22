@@ -10,7 +10,7 @@ REQUIREMENTS:
    - "devops" (SRE/DevOps log SLO triage, alert deduplication, rollout/capacity scheduling)
    - "qa" (QA/SDET API contract validation, flaky test detection, boundary rules, release gates)
    - "ml_ai" (pure-Python ML/LLM engineering: RAG chunking, cosine search, metrics, drift monitoring — zero third-party packages!)
-2. Create 2 authentic English technical discussion questions with rubric key points and follow-up probes.
+2. Create 3 authentic English technical discussion questions (dq_1, dq_2, dq_3) covering distinct engineering angles, each with rubric key points and follow-up probes.
 3. Create 3 progressive coding parts (Part 1 -> Part 2 -> Part 3) sharing ONE cohesive real-world engineering scenario:
    - Part 1: Straightforward warm-up (~10 min)
    - Part 2: Core algorithmic / engineering challenge with subtle English specification constraints (~15-20 min)

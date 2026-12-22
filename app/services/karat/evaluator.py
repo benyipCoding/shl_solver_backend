@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import logging
+import secrets
 import traceback
 from typing import Any
 
@@ -22,6 +23,7 @@ from app.models.karat import (
     KaratSession,
     KaratTranscriptTurn,
 )
+from app.models.user import User
 from app.prompts.karat_evaluator import get_evaluator_system_prompt
 from app.schemas.karat import (
     ActionPlanItem,
@@ -33,6 +35,8 @@ from app.schemas.karat import (
     KaratBlueprint,
     KaratEvaluationReport,
     KaratIntegritySummary,
+    KaratSharedReport,
+    KaratShareStatusResponse,
     PartBreakdownItem,
     ReadingMissItem,
     SpeakingUpgradeItem,
@@ -42,6 +46,7 @@ from app.services.karat.integrity import compute_integrity_summary
 from app.services.karat.llm_adapter import karat_llm_adapter
 from app.services.karat.orchestrator import compute_ai_assist_counts
 from app.services.karat.sandbox import SandboxUnavailableError, karat_sandbox_service
+from app.services.karat.session_planner import resolve_session_blueprint
 from app.services.token_record import token_record_service
 
 logger = logging.getLogger(__name__)
@@ -52,6 +57,7 @@ def _calibrate_recommendation(
     hidden_summary: dict[str, Any],
     candidate_turn_count: int,
     hint_count: int,
+    total_parts: int = 3,
 ) -> str:
     """Apply objective anti-inflation guardrails on top of LLM recommendation."""
     rec = raw_rec if raw_rec in KARAT_RECOMMENDATION_TIERS else "Requires Further Review"
@@ -67,9 +73,13 @@ def _calibrate_recommendation(
         if rec in ("Fast Track", "Invite to Next Round"):
             rec = "Do Not Pursue" if not p1_attempted else "Requires Further Review"
 
-    # Never award Fast Track if Part 2 failed hidden tests or too many hints
-    if rec == "Fast Track" and ((p2.get("sandbox_verified") and p2_ratio < 0.8) or hint_count >= 3):
-        rec = "Invite to Next Round"
+    # Calibrate Fast Track guardrail against the configured coding part count
+    if total_parts <= 1:
+        if rec == "Fast Track" and ((p1.get("sandbox_verified") and p1_ratio < 0.9) or hint_count >= 3):
+            rec = "Invite to Next Round"
+    else:
+        if rec == "Fast Track" and ((p2.get("sandbox_verified") and p2_ratio < 0.8) or hint_count >= 3):
+            rec = "Invite to Next Round"
 
     if candidate_turn_count == 0 and rec == "Fast Track":
         rec = "Invite to Next Round"
@@ -171,9 +181,11 @@ async def _run_hidden_test_audit(
     language: str,
     code_by_part: dict[str, str],
     coding_style: str = "greenfield",
+    active_parts: list | None = None,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {}
-    for part in bp.coding_parts:
+    parts_to_audit = active_parts if active_parts is not None else bp.coding_parts
+    for part in parts_to_audit:
         p_key = str(part.part_number)
         code = (code_by_part.get(p_key) or "").strip()
         active_starter = (
@@ -265,7 +277,7 @@ async def background_karat_evaluate_task(
             if not qset:
                 raise LookupError("Question set not found")
 
-            bp = KaratBlueprint.model_validate(qset.blueprint_json)
+            bp, _ = resolve_session_blueprint(session, qset)
             turns = list(
                 (
                     await db.execute(
@@ -289,11 +301,16 @@ async def background_karat_evaluate_task(
                 .all()
             )
 
-            # 1. Run objective hidden tests via Piston sandbox
+            # 1. Run objective hidden tests via Piston sandbox (only configured coding parts)
             coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
+            active_parts = list(bp.coding_parts)
             code_map = dict(session.latest_code_by_part or {})
             hidden_summary = await _run_hidden_test_audit(
-                bp, session.language, code_map, coding_style=coding_style
+                bp,
+                session.language,
+                code_map,
+                coding_style=coding_style,
+                active_parts=active_parts,
             )
 
             # 2. Prepare rich evidence bundle for Evaluator Agent
@@ -318,7 +335,7 @@ async def background_karat_evaluate_task(
                     "language": session.language,
                     "hint_count": session.hint_count,
                     "unlocked_part": session.unlocked_part,
-                    "total_parts": len(bp.coding_parts),
+                    "total_parts": len(active_parts),
                     "code_run_count": len([s for s in snapshots if s.trigger_type in ("run", "submit")]),
                 },
                 "question_title": bp.title,
@@ -329,7 +346,6 @@ async def background_karat_evaluate_task(
                         "title": p.title,
                         "prompt_summary": (p.prompt_markdown_en or "")[:900],
                         "reading_traps": p.reading_traps,
-                        "expected_complexity": p.expected_complexity,
                         "debug_bugs_rubric": p.debug_bugs_rubric if coding_style == "debug_modify" else [],
                         "debug_starter_code": (
                             (p.debug_starter_code.get(session.language) or "")[:1800]
@@ -341,7 +357,7 @@ async def background_karat_evaluate_task(
                             or next(iter(p.reference_solution.values()), "")
                         )[:1800],
                     }
-                    for p in bp.coding_parts
+                    for p in active_parts
                 ],
                 "objective_sandbox_test_results": hidden_summary,
                 "final_candidate_code_by_part": {
@@ -368,6 +384,7 @@ async def background_karat_evaluate_task(
                 hidden_summary,
                 len(candidate_turns),
                 session.hint_count,
+                total_parts=len(active_parts),
             )
 
             raw_dims = eval_json.get("dimension_scores") or {}
@@ -391,7 +408,7 @@ async def background_karat_evaluate_task(
                 if isinstance(item, dict)
             }
             part_breakdown: list[dict[str, Any]] = []
-            for part in bp.coding_parts:
+            for part in active_parts:
                 p_key = str(part.part_number)
                 hs = hidden_summary.get(p_key) or {}
                 fb = feedback_by_part.get(part.part_number) or {}
@@ -548,14 +565,18 @@ async def background_karat_evaluate_task(
 
 
 async def get_evaluation_report(
-    db: AsyncSession, session_uid: str, user_id: int
+    db: AsyncSession,
+    session_uid: str,
+    user_id: int | None = None,
+    *,
+    allow_admin: bool = False,
 ) -> KaratEvaluationReport | None:
     session = (
         await db.execute(select(KaratSession).where(KaratSession.session_uid == session_uid))
     ).scalars().first()
     if not session:
         raise LookupError("Karat session not found")
-    if session.user_id != user_id:
+    if not allow_admin and session.user_id != user_id:
         raise PermissionError("Permission denied")
 
     ev = (
@@ -565,7 +586,7 @@ async def get_evaluation_report(
         return None
 
     qset = await db.get(KaratQuestionSet, session.question_set_id)
-    bp = KaratBlueprint.model_validate(qset.blueprint_json) if qset else None
+    bp = resolve_session_blueprint(session, qset)[0] if qset else None
     interview_lang = getattr(session, "interview_language", "en")
     coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
     turns = list(
@@ -697,6 +718,7 @@ async def get_evaluation_report(
         ),
         domain=session.domain,
         level=session.level,
+        template_type=session.template_type,
         interview_language=interview_lang,
         mode=session.mode,
         coding_style=coding_style,
@@ -737,5 +759,127 @@ async def get_evaluation_report(
         duration_used_seconds=duration_used,
         evaluator_model=ev.evaluator_model,
         parent_comparison=parent_comparison,
+        is_shared=bool(getattr(session, "share_token", None)),
+        share_token=getattr(session, "share_token", None),
+        shared_at=getattr(session, "shared_at", None),
         created_at=ev.created_at,
+    )
+
+
+async def enable_session_share(
+    db: AsyncSession,
+    session_uid: str,
+    user_id: int | None = None,
+    *,
+    is_admin: bool = False,
+) -> KaratShareStatusResponse:
+    """Enable (or idempotently return) a revocable read-only share link for an evaluated session."""
+    stmt = select(KaratSession).where(KaratSession.session_uid == session_uid)
+    if not is_admin:
+        stmt = stmt.where(KaratSession.deleted_at.is_(None))
+    session = (await db.execute(stmt)).scalars().first()
+    if not session:
+        raise LookupError("未找到该 Karat 模拟面试记录")
+    if not is_admin and session.user_id != user_id:
+        raise PermissionError("无权分享他人的模拟面试报告")
+
+    ev = (
+        await db.execute(select(KaratEvaluation).where(KaratEvaluation.session_id == session.id))
+    ).scalars().first()
+    if not ev:
+        raise ValueError("该场考试尚未生成评估报告，完成后才可开启分享")
+
+    if not session.share_token:
+        session.share_token = secrets.token_urlsafe(24)
+        session.shared_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(session)
+
+    return KaratShareStatusResponse(
+        is_shared=True,
+        share_token=session.share_token,
+        shared_at=session.shared_at,
+        share_path=f"/karat/shared/{session.share_token}",
+    )
+
+
+async def revoke_session_share(
+    db: AsyncSession,
+    session_uid: str,
+    user_id: int | None = None,
+    *,
+    is_admin: bool = False,
+) -> KaratShareStatusResponse:
+    """Revoke an active read-only share link immediately."""
+    stmt = select(KaratSession).where(KaratSession.session_uid == session_uid)
+    if not is_admin:
+        stmt = stmt.where(KaratSession.deleted_at.is_(None))
+    session = (await db.execute(stmt)).scalars().first()
+    if not session:
+        raise LookupError("未找到该 Karat 模拟面试记录")
+    if not is_admin and session.user_id != user_id:
+        raise PermissionError("无权操作他人的分享状态")
+
+    if session.share_token is not None or session.shared_at is not None:
+        session.share_token = None
+        session.shared_at = None
+        await db.commit()
+
+    return KaratShareStatusResponse(
+        is_shared=False,
+        share_token=None,
+        shared_at=None,
+        share_path=None,
+    )
+
+
+async def get_shared_evaluation_report(
+    db: AsyncSession, share_token: str
+) -> KaratSharedReport:
+    """Load a privacy-safe read-only Karat report by its revocable share token (public access)."""
+    clean_token = (share_token or "").strip()
+    if not clean_token or len(clean_token) < 12:
+        raise LookupError("分享链接无效或已关闭")
+
+    session = (
+        await db.execute(
+            select(KaratSession).where(KaratSession.share_token == clean_token)
+        )
+    ).scalars().first()
+    if not session:
+        raise LookupError("分享链接不存在或已被创建者关闭")
+
+    report = await get_evaluation_report(db, session.session_uid, allow_admin=True)
+    if not report:
+        raise LookupError("该场评估报告尚未生成")
+
+    owner = await db.get(User, session.user_id)
+    candidate_name = owner.username if owner and owner.username else f"Candidate #{session.user_id}"
+
+    return KaratSharedReport(
+        share_token=clean_token,
+        shared_at=session.shared_at,
+        candidate_name=candidate_name,
+        question_title=report.question_title,
+        domain=report.domain,
+        level=report.level,
+        template_type=report.template_type,
+        interview_language=report.interview_language,
+        mode=report.mode,
+        coding_style=report.coding_style,
+        language=report.language,
+        karat_recommendation=report.karat_recommendation,
+        overall_score=report.overall_score,
+        dimension_scores=report.dimension_scores,
+        executive_summary=report.executive_summary,
+        part_breakdown=report.part_breakdown,
+        english_diagnostics=report.english_diagnostics,
+        debrief=report.debrief,
+        transcript=report.transcript,
+        hint_count=report.hint_count,
+        ai_assist_count=report.ai_assist_count,
+        ai_assisted_parts=report.ai_assisted_parts,
+        integrity_summary=report.integrity_summary,
+        duration_used_seconds=report.duration_used_seconds,
+        created_at=report.created_at,
     )

@@ -153,6 +153,9 @@ class KaratAdminSessionItem(BaseModel):
     friction_flags: list[str] = Field(default_factory=list)
     interviewer_model_key: str
     evaluator_model_key: str
+    is_shared: bool = False
+    share_token: Optional[str] = None
+    shared_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None

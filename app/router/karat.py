@@ -22,6 +22,7 @@ from app.clients.db import get_db
 from app.core.karat_models import (
     DEFAULT_KARAT_EVALUATOR_MODEL,
     DEFAULT_KARAT_INTERVIEWER_MODEL,
+    DEFAULT_KARAT_TEMPLATE,
     KARAT_ACCENTS,
     KARAT_BETA_GPT_ONLY,
     KARAT_CODING_STYLES,
@@ -48,6 +49,8 @@ from app.schemas.karat import (
     KaratEvaluationReport,
     KaratHistoryItem,
     KaratSessionDetail,
+    KaratSharedReport,
+    KaratShareStatusResponse,
     RunCodePayload,
     SaveCodeSnapshotPayload,
     SessionEventPayload,
@@ -62,7 +65,10 @@ from app.services.karat.debrief_coach import (
 )
 from app.services.karat.evaluator import (
     background_karat_evaluate_task,
+    enable_session_share,
     get_evaluation_report,
+    get_shared_evaluation_report,
+    revoke_session_share,
 )
 from app.services.karat.orchestrator import karat_orchestrator_service
 from app.services.karat.question_generator import background_karat_generate_question_task
@@ -75,6 +81,12 @@ router = APIRouter(
     prefix="/karat",
     tags=["Karat Mock Interview"],
     dependencies=[Depends(verify_user)],
+)
+
+# Public unauthenticated router for read-only revocable shared reports
+public_router = APIRouter(
+    prefix="/karat",
+    tags=["Karat Mock Interview"],
 )
 
 
@@ -145,6 +157,7 @@ async def get_karat_options(db: AsyncSession = Depends(get_db)):
                 {
                     "key": t.key,
                     "label": t.label,
+                    "max_coding_parts": t.max_coding_parts,
                     "duration_seconds": t.duration_seconds,
                     "discussion_minutes": t.discussion_minutes,
                     "coding_minutes": t.coding_minutes,
@@ -163,6 +176,7 @@ async def get_karat_options(db: AsyncSession = Depends(get_db)):
             "defaults": {
                 "interviewer_model_key": DEFAULT_KARAT_INTERVIEWER_MODEL,
                 "evaluator_model_key": DEFAULT_KARAT_EVALUATOR_MODEL,
+                "template_type": DEFAULT_KARAT_TEMPLATE,
             },
             "question_sets": question_sets,
             "sandbox_health": sandbox_health,
@@ -705,3 +719,58 @@ async def get_karat_task_status(
     elif task.status == TaskStatus.FAILED:
         data["error"] = task.error_message
     return APIResponse(data=data)
+
+
+@router.post(
+    "/sessions/{session_uid}/share",
+    response_model=APIResponse[KaratShareStatusResponse],
+)
+async def share_karat_session(
+    session_uid: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    user_id = request.state.user.id
+    try:
+        data = await enable_session_share(db, session_uid, user_id=user_id, is_admin=False)
+        return APIResponse(data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+    except PermissionError as exc:
+        return APIResponse(code=403, message=str(exc))
+    except ValueError as exc:
+        return APIResponse(code=400, message=str(exc))
+
+
+@router.delete(
+    "/sessions/{session_uid}/share",
+    response_model=APIResponse[KaratShareStatusResponse],
+)
+async def unshare_karat_session(
+    session_uid: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    user_id = request.state.user.id
+    try:
+        data = await revoke_session_share(db, session_uid, user_id=user_id, is_admin=False)
+        return APIResponse(data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+    except PermissionError as exc:
+        return APIResponse(code=403, message=str(exc))
+
+
+@public_router.get(
+    "/shared/{share_token}",
+    response_model=APIResponse[KaratSharedReport],
+)
+async def get_public_shared_karat_report(
+    share_token: str,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        report = await get_shared_evaluation_report(db, share_token)
+        return APIResponse(data=report)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))

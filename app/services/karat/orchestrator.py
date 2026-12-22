@@ -19,7 +19,9 @@ from app.clients import db as db_client
 from app.core.karat_models import (
     DEFAULT_KARAT_EVALUATOR_MODEL,
     DEFAULT_KARAT_INTERVIEWER_MODEL,
+    DEFAULT_KARAT_TEMPLATE,
     KARAT_TEMPLATES,
+    get_karat_template,
     resolve_karat_model_key,
 )
 from app.models.karat import (
@@ -42,6 +44,7 @@ from app.schemas.karat import (
     KaratHistoryItem,
     KaratSessionDetail,
     PublicCodingPartView,
+    PublicVisibleTestCase,
     RunCodePayload,
     SaveCodeSnapshotPayload,
     SessionEventPayload,
@@ -57,6 +60,10 @@ from app.services.karat.integrity import (
 from app.services.karat.llm_adapter import karat_llm_adapter
 from app.services.karat.sandbox import karat_sandbox_service
 from app.services.karat.seed_questions import ensure_seed_question_sets
+from app.services.karat.session_planner import (
+    build_session_plan,
+    resolve_session_blueprint,
+)
 from app.services.karat.stt import karat_stt_service
 from app.services.karat.tts import karat_tts_service, sanitize_for_speech
 from app.services.token_record import token_record_service
@@ -225,8 +232,20 @@ def _get_part_starter_map(part: CodingPartBlueprint, coding_style: str) -> dict[
     return dict(part.starter_code)
 
 
+def _effective_coding_parts(
+    bp: KaratBlueprint, template_type: str | None
+) -> list[CodingPartBlueprint]:
+    tpl = get_karat_template(template_type) or KARAT_TEMPLATES[DEFAULT_KARAT_TEMPLATE]
+    return list(bp.coding_parts[: max(1, tpl.max_coding_parts)])
+
+
 def _build_public_part_view(
-    part: CodingPartBlueprint, *, is_zh: bool, coding_style: str
+    part: CodingPartBlueprint,
+    *,
+    is_zh: bool,
+    coding_style: str,
+    language: str = "",
+    part_meta: dict[str, Any] | None = None,
 ) -> PublicCodingPartView:
     is_debug = coding_style == "debug_modify"
     debug_note = ""
@@ -236,22 +255,57 @@ def _build_public_part_view(
             if is_zh
             else (part.debug_task_note_en or part.debug_task_note_zh)
         )
+    meta = part_meta or {}
+    source_part_num = int(meta.get("source_part_number") or part.part_number)
+    shared_ctx_md = (
+        str(meta.get("shared_context_markdown_zh") or meta.get("shared_context_markdown_en") or "")
+        if is_zh
+        else str(meta.get("shared_context_markdown_en") or "")
+    )
+    shared_ctx_auto = bool(meta.get("shared_context_auto_open"))
+    public_tests: list[PublicVisibleTestCase] = []
+    for tc in part.visible_tests:
+        script_snippet = ""
+        sql_setup_preview = ""
+        if tc.mode == "script":
+            script_snippet = (
+                tc.script_by_language.get(language)
+                or next(iter(tc.script_by_language.values()), "")
+            ).strip()
+        elif tc.mode == "sql":
+            sql_setup_preview = (tc.sql_setup_sql or part.sql_setup_sql or "").strip()
+        public_tests.append(
+            PublicVisibleTestCase(
+                name=tc.name,
+                mode=tc.mode,
+                args=list(tc.args) if tc.mode == "function" else [],
+                script_snippet=script_snippet,
+                sql_setup_preview=sql_setup_preview,
+                expected=tc.expected,
+                unordered=bool(tc.unordered),
+            )
+        )
     return PublicCodingPartView(
         part_number=part.part_number,
+        source_part_number=source_part_num,
         title=(part.title_zh or part.title) if is_zh else part.title,
         prompt_markdown_en=(
             (part.prompt_markdown_zh or part.prompt_markdown_en)
             if is_zh
             else part.prompt_markdown_en
         ),
+        shared_context_markdown=shared_ctx_md,
+        shared_context_auto_open=shared_ctx_auto,
         glossary_en=(
             (part.glossary_zh or part.glossary_en)
             if is_zh
             else part.glossary_en
         ),
+        entry_function=dict(part.entry_function),
         starter_code=_get_part_starter_map(part, coding_style),
         debug_task_note=debug_note,
         visible_test_count=len(part.visible_tests),
+        visible_tests=public_tests,
     )
 
 
@@ -292,7 +346,7 @@ class KaratOrchestratorService:
     ) -> KaratSessionDetail:
         await ensure_seed_question_sets(db)
 
-        template = KARAT_TEMPLATES.get(payload.template_type)
+        template = get_karat_template(payload.template_type)
         if not template:
             raise ValueError(f"Unsupported template_type: {payload.template_type}")
 
@@ -326,27 +380,51 @@ class KaratOrchestratorService:
         if not question_set:
             raise ValueError(f"No verified question sets found for domain '{payload.domain}'")
 
-        bp = KaratBlueprint.model_validate(question_set.blueprint_json)
+        bp_raw = KaratBlueprint.model_validate(question_set.blueprint_json)
         language = payload.language
-        if language not in bp.supported_languages and bp.supported_languages:
-            language = bp.supported_languages[0]
+        if language not in bp_raw.supported_languages and bp_raw.supported_languages:
+            language = bp_raw.supported_languages[0]
 
-        has_debug = _blueprint_supports_debug_modify(bp)
-        requested_style = getattr(payload, "coding_style", "random") or "random"
-        if requested_style == "random":
-            resolved_style = random.choice(["greenfield", "debug_modify"]) if has_debug else "greenfield"
-        elif requested_style == "debug_modify":
-            resolved_style = "debug_modify" if has_debug else "greenfield"
-        else:
-            resolved_style = "greenfield"
-
-        initial_code_by_part: dict[str, str] = {}
-        for part in bp.coding_parts:
-            starter_map = _get_part_starter_map(part, resolved_style)
-            starter = starter_map.get(language) or next(
-                iter(starter_map.values()), ""
+        # Load verified same-domain question sets & user's prior non-deleted sessions
+        # for cross-randomized coding part × coding style × discussion pool selection.
+        domain_qsets = list(
+            (
+                await db.execute(
+                    select(KaratQuestionSet).where(
+                        KaratQuestionSet.domain == payload.domain,
+                        KaratQuestionSet.verification_status == "verified",
+                    )
+                )
             )
-            initial_code_by_part[str(part.part_number)] = starter
+            .scalars()
+            .all()
+        )
+        prior_sessions = list(
+            (
+                await db.execute(
+                    select(KaratSession)
+                    .where(
+                        KaratSession.user_id == user_id,
+                        KaratSession.domain == payload.domain,
+                        KaratSession.deleted_at.is_(None),
+                    )
+                    .order_by(desc(KaratSession.created_at))
+                    .limit(60)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        requested_style = getattr(payload, "coding_style", "random") or "random"
+        resolved_style, session_plan = build_session_plan(
+            question_set=question_set,
+            domain_question_sets=domain_qsets,
+            prior_sessions=prior_sessions,
+            level=payload.level,
+            template_type=payload.template_type,
+            requested_coding_style=requested_style,
+        )
 
         session = KaratSession(
             user_id=user_id,
@@ -367,8 +445,19 @@ class KaratOrchestratorService:
             unlocked_part=0,
             discussion_index=0,
             duration_seconds=template.duration_seconds,
-            latest_code_by_part=initial_code_by_part,
+            latest_code_by_part={},
+            session_plan_json=session_plan,
         )
+        resolved_bp, _ = resolve_session_blueprint(session, question_set)
+        initial_code_by_part: dict[str, str] = {}
+        for part in resolved_bp.coding_parts:
+            starter_map = _get_part_starter_map(part, resolved_style)
+            starter = starter_map.get(language) or next(
+                iter(starter_map.values()), ""
+            )
+            initial_code_by_part[str(part.part_number)] = starter
+        session.latest_code_by_part = initial_code_by_part
+
         db.add(session)
         await db.commit()
         await db.refresh(session)
@@ -396,7 +485,10 @@ class KaratOrchestratorService:
             KaratSession.domain == domain,
             KaratSession.deleted_at.is_(None),
         )
-        recent_ids = set((await db.execute(recent_stmt)).scalars().all())
+        recent_id_list = list((await db.execute(recent_stmt)).scalars().all())
+        seen_counts: dict[int, int] = {}
+        for qid in recent_id_list:
+            seen_counts[qid] = seen_counts.get(qid, 0) + 1
 
         q_stmt = select(KaratQuestionSet).where(
             KaratQuestionSet.domain == domain,
@@ -406,14 +498,14 @@ class KaratOrchestratorService:
         if not candidates:
             return None
 
-        # Priority: not excluded -> supports chosen language -> unseen -> exact level
+        # Priority: not excluded -> supports chosen language -> fewest prior plays -> exact level
         def score(q: KaratQuestionSet) -> tuple[int, int, int, int, int]:
             is_excluded = 1 if q.id in excluded_ids else 0
             supported = (q.blueprint_json or {}).get("supported_languages") or []
             lang_mismatch = 0 if (not supported or language in supported) else 1
-            is_seen = 1 if q.id in recent_ids else 0
+            play_count = seen_counts.get(q.id, 0)
             level_mismatch = 0 if q.level == level else 1
-            return (is_excluded, lang_mismatch, is_seen, level_mismatch, q.id)
+            return (is_excluded, lang_mismatch, play_count, level_mismatch, q.id)
 
         candidates.sort(key=score)
         return candidates[0]
@@ -439,7 +531,7 @@ class KaratOrchestratorService:
         self, db: AsyncSession, session_uid: str, user_id: int
     ) -> KaratSessionDetail:
         session, qset = await self._load_session_and_qset(db, session_uid, user_id)
-        bp = KaratBlueprint.model_validate(qset.blueprint_json)
+        bp, part_meta = resolve_session_blueprint(session, qset)
         elapsed, remaining = _compute_elapsed_and_remaining(session)
 
         parent_uid: str | None = None
@@ -456,9 +548,16 @@ class KaratOrchestratorService:
 
         is_zh = getattr(session, "interview_language", "en") == "zh"
         coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
+        active_parts = list(bp.coding_parts)
         unlocked_views: list[PublicCodingPartView] = [
-            _build_public_part_view(part, is_zh=is_zh, coding_style=coding_style)
-            for part in bp.coding_parts
+            _build_public_part_view(
+                part,
+                is_zh=is_zh,
+                coding_style=coding_style,
+                language=session.language,
+                part_meta=part_meta.get(part.part_number),
+            )
+            for part in active_parts
             if part.part_number <= session.unlocked_part
         ]
 
@@ -490,7 +589,7 @@ class KaratOrchestratorService:
             evaluator_model_key=session.evaluator_model_key,
             phase=session.phase,
             unlocked_part=session.unlocked_part,
-            total_parts=len(bp.coding_parts),
+            total_parts=len(active_parts),
             discussion_index=session.discussion_index,
             total_discussions=len(bp.discussion_questions),
             duration_seconds=session.duration_seconds,
@@ -529,8 +628,11 @@ class KaratOrchestratorService:
     ) -> KaratSessionDetail:
         session, qset = await self._load_session_and_qset(db, session_uid, user_id)
         if session.phase == KaratPhase.LOBBY.value:
-            template = KARAT_TEMPLATES.get(session.template_type, KARAT_TEMPLATES["standard_60"])
-            bp = KaratBlueprint.model_validate(qset.blueprint_json)
+            template = (
+                get_karat_template(session.template_type)
+                or KARAT_TEMPLATES[DEFAULT_KARAT_TEMPLATE]
+            )
+            bp, _ = resolve_session_blueprint(session, qset)
             session.started_at = datetime.now(timezone.utc)
             if template.has_discussion and bp.discussion_questions:
                 session.phase = KaratPhase.DISCUSSION.value
@@ -635,7 +737,7 @@ class KaratOrchestratorService:
         payload: RunCodePayload,
     ) -> CodeExecutionResponse:
         session, qset = await self._load_session_and_qset(db, session_uid, user_id)
-        bp = KaratBlueprint.model_validate(qset.blueprint_json)
+        bp, _ = resolve_session_blueprint(session, qset)
         part = self._find_part(bp, payload.part_number)
         sql_setup = part.sql_setup_sql if part else ""
         result = await karat_sandbox_service.run_free_code(
@@ -709,7 +811,7 @@ class KaratOrchestratorService:
         payload: SubmitPartPayload,
     ) -> CodeExecutionResponse:
         session, qset = await self._load_session_and_qset(db, session_uid, user_id)
-        bp = KaratBlueprint.model_validate(qset.blueprint_json)
+        bp, _ = resolve_session_blueprint(session, qset)
         part = self._find_part(bp, payload.part_number)
         if not part:
             raise ValueError(f"Invalid part_number: {payload.part_number}")
@@ -1110,7 +1212,7 @@ class KaratOrchestratorService:
                 yield _sse_frame("error", {"message": str(exc)})
                 return
 
-            bp = KaratBlueprint.model_validate(qset.blueprint_json)
+            bp, _ = resolve_session_blueprint(session, qset)
             if payload.code is not None and payload.part_number:
                 code_map = dict(session.latest_code_by_part or {})
                 code_map[str(payload.part_number)] = payload.code
@@ -1166,7 +1268,7 @@ class KaratOrchestratorService:
         client_ip: str,
         request_path: str,
     ) -> AsyncGenerator[str, None]:
-        bp = KaratBlueprint.model_validate(qset.blueprint_json)
+        bp, part_meta = resolve_session_blueprint(session, qset)
         elapsed, remaining = _compute_elapsed_and_remaining(session)
 
         active_code = current_code
@@ -1176,6 +1278,7 @@ class KaratOrchestratorService:
         interview_lang = getattr(session, "interview_language", "en")
         coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
         is_zh = interview_lang == "zh"
+        active_parts = list(bp.coding_parts)
 
         context_block = build_interviewer_context_block(
             domain=session.domain,
@@ -1186,12 +1289,14 @@ class KaratOrchestratorService:
             duration_seconds=session.duration_seconds,
             unlocked_part=session.unlocked_part,
             discussion_index=session.discussion_index,
-            blueprint=qset.blueprint_json,
+            blueprint=bp.model_dump(),
             current_code=active_code,
             language=session.language,
             last_run_summary=last_run_summary,
             interview_language=interview_lang,
             coding_style=coding_style,
+            max_coding_parts=len(active_parts),
+            shared_context_by_part=part_meta,
         )
 
         # Build recent conversation history (last 20 dialogue turns keeps latency & cost tiny)
@@ -1340,8 +1445,14 @@ class KaratOrchestratorService:
 
         # Build updated unlocked coding parts & discussion prompt for instant UI sync
         unlocked_views = [
-            _build_public_part_view(p, is_zh=is_zh, coding_style=coding_style).model_dump()
-            for p in bp.coding_parts
+            _build_public_part_view(
+                p,
+                is_zh=is_zh,
+                coding_style=coding_style,
+                language=session.language,
+                part_meta=part_meta.get(p.part_number),
+            ).model_dump()
+            for p in active_parts
             if p.part_number <= session.unlocked_part
         ]
         current_dq_prompt = None
@@ -1400,7 +1511,7 @@ class KaratOrchestratorService:
     def _apply_control_action(
         session: KaratSession, bp: KaratBlueprint, action: str
     ) -> str:
-        total_parts = len(bp.coding_parts)
+        total_parts = len(_effective_coding_parts(bp, session.template_type))
         total_dq = len(bp.discussion_questions)
 
         if action == "ADVANCE_DISCUSSION":
@@ -1457,13 +1568,22 @@ class KaratOrchestratorService:
     ) -> str:
         et = payload.event_type
         is_zh = getattr(session, "interview_language", "en") == "zh"
+        coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
+        total_parts = len(_effective_coding_parts(bp, session.template_type))
+        active_part_num = payload.part_number or session.unlocked_part or 1
 
         if is_zh:
             if et == "SESSION_START":
+                coding_desc = (
+                    "1 道工程编程题"
+                    if total_parts == 1
+                    else f"{total_parts} 阶段递进编程题"
+                )
+                total_dq = len(bp.discussion_questions)
                 if session.phase == KaratPhase.DISCUSSION.value and bp.discussion_questions:
                     return (
                         "[系统事件: SESSION_START] 请用自然亲切的中文以 Karat 面试官身份欢迎候选人，"
-                        "简短说明本场面试节奏（先进行简短技术问答，再进入 3 阶段递进编程），"
+                        f"简短说明本场面试节奏（先进行 {total_dq} 道专业技术问答，再进入 {coding_desc}），"
                         "然后直接用清晰的中文提出第 1 道技术问答题，保持简洁。"
                     )
                 return (
@@ -1477,26 +1597,30 @@ class KaratOrchestratorService:
                 )
             if et == "PART_SUBMITTED":
                 if payload.passed_tests is not None and payload.total_tests and payload.passed_tests == payload.total_tests:
+                    if active_part_num < total_parts:
+                        return (
+                            f"[系统事件: PART_SUBMITTED] 候选人的代码通过了 Part {active_part_num} 的全部 {payload.total_tests} 个样例测试！"
+                            f"请简短肯定，不需要追问时间/空间复杂度，直接输出 UNLOCK_NEXT_PART 解锁 Part {active_part_num + 1} 并引导对方看新题。"
+                        )
                     return (
-                        f"[系统事件: PART_SUBMITTED] 候选人的代码通过了 Part {payload.part_number} 的全部 {payload.total_tests} 个样例测试！"
-                        "请简短表扬，并先追问这段代码的时间复杂度和空间复杂度（要求用题干变量表示），再准备解锁下一问。"
+                        f"[系统事件: PART_SUBMITTED] 候选人的代码通过了最后一道题（Part {active_part_num}/{total_parts}）的全部 {payload.total_tests} 个样例测试！"
+                        "请简短表扬，不需要追问时间/空间复杂度，直接输出 WRAP_UP 礼貌收尾，提示对方点击右上角红色「交卷评估」按钮查看评估报告。"
                     )
                 return (
-                    f"[系统事件: PART_SUBMITTED] 候选人运行了 Part {payload.part_number} 样例测试，通过了 {payload.passed_tests}/{payload.total_tests}。"
-                    "请简短引导对方观察失败用例，说说可能是哪个边界条件没处理好。"
+                    f"[系统事件: PART_SUBMITTED] 候选人运行了 Part {active_part_num} 样例测试，通过了 {payload.passed_tests}/{payload.total_tests}。"
+                    "请简短引导对方观察失败用例，说说可能是哪个边界条件或逻辑没处理好。"
                 )
             if et == "SILENCE_NUDGE":
                 cur_part = KaratOrchestratorService._find_part(bp, session.unlocked_part)
-                starter = (
-                    (cur_part.starter_code or {}).get(session.language, "").strip()
-                    if cur_part
-                    else ""
+                starter_map = (
+                    _get_part_starter_map(cur_part, coding_style) if cur_part else {}
                 )
+                starter = (starter_map.get(session.language) or "").strip()
                 cur_code = (payload.code or "").strip()
                 if not cur_code or cur_code == starter:
                     return (
-                        "[系统事件: SILENCE_NUDGE] 候选人已经安静了约 2 分钟且右侧代码尚未动笔。"
-                        "请温和简短地询问对方看题是否有需要澄清的地方；如果思路已经聊过了，请明确提醒对方“现在可以直接在右侧编辑器开始写代码，写完点运行样例测试就行”。"
+                        "[系统事件: SILENCE_NUDGE] 候选人已经安静了约 2 分钟且右侧代码尚未修改。"
+                        "请温和简短地询问对方看题是否有需要澄清的地方；如果思路已经聊过了，请明确提醒对方“现在可以直接在右侧编辑器开始写/改代码，完成后点运行样例测试就行”。"
                     )
                 return (
                     "[系统事件: SILENCE_NUDGE] 候选人已经安静写代码约 2 分钟了。"
@@ -1520,10 +1644,16 @@ class KaratOrchestratorService:
             return "[系统事件] 请用中文自然推进面试。"
 
         if et == "SESSION_START":
+            coding_desc_en = (
+                "1 live coding problem"
+                if total_parts == 1
+                else f"{total_parts} progressive coding parts"
+            )
+            total_dq = len(bp.discussion_questions)
             if session.phase == KaratPhase.DISCUSSION.value and bp.discussion_questions:
                 return (
                     "[SYSTEM EVENT: SESSION_START] Greet the candidate warmly as a Karat Interview Engineer, "
-                    "briefly state the structure of today's session (short technical discussion followed by progressive live coding), "
+                    f"briefly state the structure of today's session ({total_dq} technical discussion questions followed by {coding_desc_en}), "
                     "and immediately ask Discussion Question 1 clearly in English. Keep it concise."
                 )
             return (
@@ -1537,26 +1667,30 @@ class KaratOrchestratorService:
             )
         if et == "PART_SUBMITTED":
             if payload.passed_tests is not None and payload.total_tests and payload.passed_tests == payload.total_tests:
+                if active_part_num < total_parts:
+                    return (
+                        f"[SYSTEM EVENT: PART_SUBMITTED] Great news—the candidate's code passed all {payload.total_tests} visible sample tests for Part {active_part_num}! "
+                        f"Congratulate them briefly—do NOT ask for time or space complexity—and immediately emit UNLOCK_NEXT_PART to unlock Part {active_part_num + 1}."
+                    )
                 return (
-                    f"[SYSTEM EVENT: PART_SUBMITTED] Great news—the candidate's code passed all {payload.total_tests} visible sample tests for Part {payload.part_number}! "
-                    "Congratulate them briefly, and ask them to state the time and space complexity of their solution in terms of the input variables before moving on."
+                    f"[SYSTEM EVENT: PART_SUBMITTED] Great news—the candidate's code passed all {payload.total_tests} visible sample tests for the final coding part (Part {active_part_num}/{total_parts})! "
+                    "Congratulate them warmly—do NOT ask for time or space complexity—and immediately emit WRAP_UP, letting them know they can click the red Finish button in the top right for their evaluation report."
                 )
             return (
-                f"[SYSTEM EVENT: PART_SUBMITTED] The candidate ran sample tests for Part {payload.part_number} "
+                f"[SYSTEM EVENT: PART_SUBMITTED] The candidate ran sample tests for Part {active_part_num} "
                 f"and passed {payload.passed_tests}/{payload.total_tests}. Briefly ask them to inspect the failing test case and explain what edge case might be off."
             )
         if et == "SILENCE_NUDGE":
             cur_part = KaratOrchestratorService._find_part(bp, session.unlocked_part)
-            starter = (
-                (cur_part.starter_code or {}).get(session.language, "").strip()
-                if cur_part
-                else ""
+            starter_map = (
+                _get_part_starter_map(cur_part, coding_style) if cur_part else {}
             )
+            starter = (starter_map.get(session.language) or "").strip()
             cur_code = (payload.code or "").strip()
             if not cur_code or cur_code == starter:
                 return (
-                    "[SYSTEM EVENT: SILENCE_NUDGE] The candidate has been quiet for about 2 minutes and hasn't typed code yet. "
-                    "Briefly and warmly ask if they have any questions about the prompt, or remind them they can go ahead and start coding in the right-hand editor whenever ready."
+                    "[SYSTEM EVENT: SILENCE_NUDGE] The candidate has been quiet for about 2 minutes and hasn't modified code yet. "
+                    "Briefly and warmly ask if they have any questions about the prompt, or remind them they can go ahead and start editing code in the right-hand editor whenever ready."
                 )
             return (
                 "[SYSTEM EVENT: SILENCE_NUDGE] The candidate has been quietly coding for about 2 minutes. "

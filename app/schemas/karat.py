@@ -89,7 +89,7 @@ class KaratBlueprint(BaseModel):
 class CreateKaratSessionPayload(BaseModel):
     domain: KaratDomain = "backend"
     level: KaratLevel = "mid"
-    template_type: KaratTemplateType = "standard_60"
+    template_type: KaratTemplateType = "coding_1"
     interview_language: KaratInterviewLanguage = "en"
     mode: KaratMode = "practice"
     coding_style: KaratCodingStylePreference = "random"
@@ -214,14 +214,29 @@ class CodeExecutionResponse(BaseModel):
     cases: list[TestCaseResultItem] = Field(default_factory=list)
 
 
+class PublicVisibleTestCase(BaseModel):
+    name: str
+    mode: Literal["function", "script", "sql"] = "function"
+    args: list[Any] = Field(default_factory=list)
+    script_snippet: str = ""
+    sql_setup_preview: str = ""
+    expected: Any = None
+    unordered: bool = False
+
+
 class PublicCodingPartView(BaseModel):
     part_number: int
+    source_part_number: int = 1
     title: str
     prompt_markdown_en: str
+    shared_context_markdown: str = ""
+    shared_context_auto_open: bool = False
     glossary_en: dict[str, str] = Field(default_factory=dict)
+    entry_function: dict[str, str] = Field(default_factory=dict)
     starter_code: dict[str, str] = Field(default_factory=dict)
     debug_task_note: str = ""
     visible_test_count: int = 0
+    visible_tests: list[PublicVisibleTestCase] = Field(default_factory=list)
 
 
 class TranscriptTurnItem(BaseModel):
@@ -365,6 +380,7 @@ class KaratEvaluationReport(BaseModel):
     question_title: str
     domain: str
     level: str
+    template_type: str = "coding_1"
     interview_language: str = "en"
     mode: str
     coding_style: str = "greenfield"
@@ -387,6 +403,46 @@ class KaratEvaluationReport(BaseModel):
     duration_used_seconds: int = 0
     evaluator_model: str = ""
     parent_comparison: Optional[dict[str, Any]] = None
+    is_shared: bool = False
+    share_token: Optional[str] = None
+    shared_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+
+
+class KaratShareStatusResponse(BaseModel):
+    is_shared: bool
+    share_token: Optional[str] = None
+    shared_at: Optional[datetime] = None
+    share_path: Optional[str] = None
+
+
+class KaratSharedReport(BaseModel):
+    """Privacy-safe read-only Karat evaluation report exposed via a revocable share token."""
+
+    share_token: str
+    shared_at: Optional[datetime] = None
+    candidate_name: str
+    question_title: str
+    domain: str
+    level: str
+    template_type: str = "coding_1"
+    interview_language: str = "en"
+    mode: str
+    coding_style: str = "greenfield"
+    language: str
+    karat_recommendation: str
+    overall_score: float
+    dimension_scores: dict[str, float]
+    executive_summary: str
+    part_breakdown: list[PartBreakdownItem] = Field(default_factory=list)
+    english_diagnostics: EnglishDiagnosticsReport
+    debrief: DebriefCoachingReport = Field(default_factory=DebriefCoachingReport)
+    transcript: list[TranscriptTurnItem] = Field(default_factory=list)
+    hint_count: int = 0
+    ai_assist_count: int = 0
+    ai_assisted_parts: list[int] = Field(default_factory=list)
+    integrity_summary: KaratIntegritySummary = Field(default_factory=KaratIntegritySummary)
+    duration_used_seconds: int = 0
     created_at: Optional[datetime] = None
 
 

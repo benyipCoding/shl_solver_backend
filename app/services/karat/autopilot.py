@@ -29,6 +29,7 @@ from app.schemas.karat import (
     KaratBlueprint,
 )
 from app.services.karat.llm_adapter import karat_llm_adapter
+from app.services.karat.session_planner import resolve_session_blueprint
 from app.services.token_record import token_record_service
 
 
@@ -43,8 +44,8 @@ Return ONLY a valid JSON object with exact keys:
 }
 
 QUALITY TIER RULES:
-- "correct": Act like a strong Senior / Fast-Track candidate. Directly answer the interviewer's latest prompt with accurate engineering reasoning, concrete trade-offs, edge cases, or exact optimal algorithm + Big-O time/space complexity. Keep it natural and concise (2-5 spoken sentences).
-- "partial": Act like an average candidate. Get the high-level direction roughly right (~40-50% of key points), but intentionally omit 1-2 important edge cases, failure fallbacks, or complexity details so the interviewer has clear room to follow up. Keep it 2-4 spoken sentences.
+- "correct": Act like a strong Senior / Fast-Track candidate. Directly answer the interviewer's latest prompt with accurate engineering reasoning, concrete trade-offs, edge cases, or clear solution approach. Keep it natural and concise (2-5 spoken sentences). Do NOT volunteer Big-O time or space complexity analysis unless explicitly asked by the interviewer.
+- "partial": Act like an average candidate. Get the high-level direction roughly right (~40-50% of key points), but intentionally omit 1-2 important edge cases or failure fallbacks so the interviewer has clear room to follow up. Keep it 2-4 spoken sentences.
 - "wrong": Act like a candidate who is stuck, confused, or has a clear misconception. Either candidly admit you are unsure/stuck on this detail and ask for guidance, OR propose a clearly flawed naive approach that violates a key constraint. Keep it 1-3 realistic spoken sentences.
 
 LANGUAGE RULE:
@@ -65,7 +66,7 @@ Return ONLY a valid JSON object with exact keys:
 }
 
 QUALITY TIER RULES FOR CODE:
-- "correct": Produce clean, complete, idiomatic, runnable code in the requested language that matches the exact entry function signature and passes ALL visible and hidden test cases with optimal time/space complexity (use the provided reference solution and visible tests as ground truth to guarantee 100% correctness). For Python use stdlib only; for JS/TS use top-level `function <entry_function>(...)` declarations.
+- "correct": Produce clean, complete, idiomatic, runnable code in the requested language that matches the exact entry function signature and passes ALL visible and hidden test cases cleanly (use the provided reference solution and visible tests as ground truth to guarantee 100% correctness). For Python use stdlib only; for JS/TS use top-level `function <entry_function>(...)` declarations.
 - "partial": Produce plausible, syntactically valid runnable code with the exact entry function signature that handles simple happy paths, BUT intentionally introduces 1-2 subtle realistic bugs (e.g., forgetting to sort output, missing deduplication, off-by-one boundary, or ignoring an empty/tie-break edge case) so that some tests pass and some tests fail.
 - "wrong": Produce syntactically valid or mildly broken candidate code with the exact entry function signature that uses a clearly flawed/naive logic (returning wrong structure/empty results or hitting a runtime bug on sample tests) so that visible tests fail clearly.
 """
@@ -110,7 +111,7 @@ async def generate_admin_autopilot_response(
     if not qset:
         raise LookupError("Question set not found")
 
-    bp = KaratBlueprint.model_validate(qset.blueprint_json)
+    bp, _ = resolve_session_blueprint(session, qset)
     interview_lang = getattr(session, "interview_language", "en") or "en"
     model_key = session.interviewer_model_key or DEFAULT_KARAT_INTERVIEWER_MODEL
 
@@ -179,7 +180,6 @@ async def generate_admin_autopilot_response(
             "debug_bugs_rubric": part.debug_bugs_rubric if coding_style == "debug_modify" else [],
             "reference_solution": part.reference_solution.get(lang, ""),
             "visible_tests": [t.model_dump() for t in part.visible_tests],
-            "expected_complexity": part.expected_complexity,
             "reading_traps": part.reading_traps,
             "sql_setup_sql": part.sql_setup_sql if lang == "sql" else "",
         }
@@ -266,7 +266,6 @@ async def generate_admin_autopilot_response(
                     "prompt": part.prompt_markdown_zh
                     if interview_lang == "zh" and part.prompt_markdown_zh
                     else part.prompt_markdown_en,
-                    "expected_complexity": part.expected_complexity,
                     "reading_traps": part.reading_traps,
                     "debug_bugs_rubric": part.debug_bugs_rubric if coding_style == "debug_modify" else [],
                     "reference_solution": part.reference_solution.get(lang, ""),

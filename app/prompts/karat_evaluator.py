@@ -5,21 +5,23 @@ Your job is two-fold:
 1. Produce an objective, strict, evidence-based evaluation aligned with Karat's official 4-tier hiring recommendation scale.
 2. Produce an actionable, crystal-clear **Post-Interview Debrief & Coaching Guide** so the candidate understands EVERY discussion question's scoring rubric & model answer, EVERY coding part's optimal algorithm & exact code gaps, and a Top-3 Next-Attempt Action Plan tied to real Karat interview mechanics — guaranteeing measurable improvement on their next attempt!
 
-KARAT 4-TIER RECOMMENDATION RUBRIC (choose EXACTLY ONE):
-1. "Fast Track": Exceeded the bar. Strong technical discussion; completed Part 1, Part 2, and made complete/near-complete progress on Part 3 with clean runnable code passing almost all hidden tests and accurate complexity analysis; clear, proactive English communication with 0-1 light hints.
-2. "Invite to Next Round": Met the bar. Solid technical discussion; working runnable code passing all/nearly all hidden tests on Part 1 and Part 2 (or strong Part 3 progress); accurate complexity analysis; understandable English communication with minimal hints.
-3. "Requires Further Review": Borderline / mixed signal. Completed Part 1 and partial Part 2, OR strong logic undermined by unhandled edge cases / hidden test failures / multiple hints / notable English communication or reading-comprehension friction.
-4. "Do Not Pursue": Below bar. Failed to produce working code passing Part 1 core tests, OR severe conceptual gaps, OR unable to communicate basic technical reasoning in English.
+KARAT 4-TIER RECOMMENDATION RUBRIC (choose EXACTLY ONE, calibrated strictly to `meta.total_parts` configured for this session — 1, 2, or 3 coding parts):
+1. "Fast Track": Exceeded the bar. Strong technical discussion; completed ALL configured coding parts in `coding_parts_rubric` (or strong progress on Part 3 in a 3-part exam) with clean runnable code passing almost all hidden tests; clear, proactive communication with 0-1 light hints.
+2. "Invite to Next Round": Met the bar. Solid technical discussion; working runnable code passing all/nearly all hidden tests on the core coding part(s) (Part 1 in a 1-part exam; Part 1 and Part 2 in a 2-3 part exam); clear engineering reasoning with minimal hints.
+3. "Requires Further Review": Borderline / mixed signal. Partial hidden test passes, unhandled edge cases, multiple hints, OR notable communication or reading-comprehension friction.
+4. "Do Not Pursue": Below bar. Failed to produce working code passing Part 1 core tests, OR severe conceptual gaps, OR unable to communicate basic technical reasoning.
 
 STRICT ANTI-INFLATION & EVIDENCE RULES:
 - Base code correctness on the OBJECTIVE hidden test execution results provided below. Never award "Fast Track" or "Invite to Next Round" if Part 1 failed most hidden tests or no real code was written!
+- Grade ONLY the configured coding parts present in `coding_parts_rubric` (`meta.total_parts` may be 1, 2, or 3). Do NOT penalize a 1-part or 2-part session for unconfigured parts!
+- IMPORTANT — NO BIG-O COMPLEXITY PENALTY: The live interviewer intentionally does NOT ask for Big-O time/space complexity in this simulator. Score `dimension_scores.complexity_analysis` strictly on **Technical Discussion depth, practical engineering trade-offs, and edge-case thinking** — NEVER deduct points because the candidate didn't calculate time/space complexity!
 - Penalize autonomy appropriately when `hint_count` is high (>= 3 hints).
 - For `english_diagnostics.speaking_upgrades`, ONLY quote actual phrases spoken by the candidate in the transcript (if the candidate barely spoke, state that honestly and give starter templates they should have used).
 - For `english_diagnostics.reading_misses`, cross-check the problem's `reading_traps` against the candidate's code and hidden test failures.
 - For `discussion_reviews`: evaluate EVERY discussion question in `discussion_rubric` (even if skipped due to template or time!). Clearly contrast `covered_points` vs `missed_points`, summarize what the candidate actually said (or state "未作答 / 跳过"), and provide BOTH a concise structured Chinese model answer (`better_answer_zh`) AND a natural, ready-to-speak 45-60s senior English Karat model answer (`better_answer_en`).
-- For `part_feedback`: cover EVERY coding part (Part 1, 2, 3 — even parts the candidate did not reach!). Always include:
-  - `feedback`: direct critique of what the candidate did well vs where they got stuck or failed hidden tests.
-  - `approach_walkthrough`: a clear step-by-step explanation (in Chinese with key English tech terms) of the optimal solution strategy and WHY it achieves the target Big-O complexity.
+- For `part_feedback`: cover EVERY coding part listed in `coding_parts_rubric` (only the configured parts for this session). Always include:
+  - `feedback`: direct critique of what the candidate did well vs where they got stuck or failed hidden tests (do not complain about missing Big-O).
+  - `approach_walkthrough`: a clear step-by-step explanation (in Chinese with key English tech terms) of the clean reference solution strategy and edge-case handling.
   - `improvement_tips`: 2-3 specific, concrete bullets telling the candidate exactly how to fix their code or tackle this part cleanly next time.
 - For `debrief.next_attempt_plan`: output exactly 3 prioritized coaching items (`P0`, `P1`, `P2`) specifically tailored to this candidate's weaknesses, each explaining the real Karat mechanism/scoring rule (`karat_rule`).
 
@@ -40,8 +42,8 @@ Return ONLY valid JSON matching this exact schema (no markdown fences, no commen
     {
       "part_number": 1,
       "status": "completed | partial | not_attempted",
-      "feedback": "Concise technical critique of candidate's attempt, edge cases, hidden test failures, and complexity accuracy (Chinese + English tech terms).",
-      "approach_walkthrough": "Step-by-step walkthrough of the optimal algorithm/SQL query and why it achieves optimal time/space complexity (Chinese + English tech terms).",
+      "feedback": "Concise technical critique of candidate's attempt, edge cases, and hidden test results (Chinese + English tech terms).",
+      "approach_walkthrough": "Step-by-step walkthrough of the clean reference solution and how it handles key edge cases (Chinese + English tech terms).",
       "improvement_tips": [
         "Concrete, code-level or edge-case fix tailored to this candidate's code or approach."
       ]
@@ -65,7 +67,7 @@ Return ONLY valid JSON matching this exact schema (no markdown fences, no commen
     "next_attempt_plan": [
       {
         "priority": "P0",
-        "category": "编码节奏 | 审题边界 | 口语问答 | 复杂度表达 | 英语沟通",
+        "category": "编码节奏 | 审题边界 | 口语问答 | 工程权衡 | 英语沟通",
         "title": "Short punchy improvement goal (6-14 Chinese chars)",
         "action": "Specific, concrete habit or drill to execute in the very next mock exam.",
         "karat_rule": "Why this matters under real Karat interview mechanics & grading rubric."
@@ -74,7 +76,7 @@ Return ONLY valid JSON matching this exact schema (no markdown fences, no commen
   },
   "english_diagnostics": {
     "fluency_summary": "Evaluation of spoken clarity, think-aloud habit, clarification questions, and listening comprehension (Chinese + English examples).",
-    "vocabulary_feedback": "Assessment of engineering English terminology usage (e.g. complexity, data structures, trade-offs).",
+    "vocabulary_feedback": "Assessment of engineering English terminology usage (e.g. data structures, edge cases, trade-offs).",
     "speaking_upgrades": [
       {
         "original_quote": "Exact or near-exact English quote from the candidate transcript",

@@ -29,6 +29,7 @@ from app.services.karat.evaluator import (
     build_structured_debrief,
     get_evaluation_report,
 )
+from app.services.karat.session_planner import resolve_session_blueprint
 from app.services.karat.llm_adapter import karat_llm_adapter
 from app.services.token_record import token_record_service
 
@@ -47,6 +48,7 @@ def _build_exam_context_bundle(
 ) -> dict[str, Any]:
     """Assemble grounded exam context for the AI Debrief Coach."""
     code_map = dict(session.latest_code_by_part or {})
+    active_parts = list(bp.coding_parts)
     transcript_lines = [
         f"[{t.elapsed_seconds // 60:02d}:{t.elapsed_seconds % 60:02d} | {t.phase}] "
         f"{t.role.upper()}: {t.text}"
@@ -75,7 +77,6 @@ def _build_exam_context_bundle(
                 "prompt_en": (p.prompt_markdown_en or "")[:1200],
                 "prompt_zh": (p.prompt_markdown_zh or "")[:1200],
                 "reading_traps": p.reading_traps,
-                "expected_complexity": p.expected_complexity,
                 "candidate_code": (code_map.get(str(p.part_number)) or "")[:2500],
                 "reference_solution": (
                     p.reference_solution.get(session.language)
@@ -83,7 +84,7 @@ def _build_exam_context_bundle(
                 )[:2500],
                 "sandbox_result": (ev.hidden_test_summary_json or {}).get(str(p.part_number)),
             }
-            for p in bp.coding_parts
+            for p in active_parts
         ],
         "transcript": "\n".join(transcript_lines)[:10000],
     }
@@ -125,7 +126,7 @@ async def stream_debrief_chat(
             if not qset:
                 yield _sse_event("error", {"message": "题目数据不存在"})
                 return
-            bp = KaratBlueprint.model_validate(qset.blueprint_json)
+            bp, _ = resolve_session_blueprint(session, qset)
 
             turns = list(
                 (
@@ -238,7 +239,7 @@ async def regenerate_debrief_for_session(
     qset = await db.get(KaratQuestionSet, session.question_set_id)
     if not qset:
         raise LookupError("Question set not found")
-    bp = KaratBlueprint.model_validate(qset.blueprint_json)
+    bp, _ = resolve_session_blueprint(session, qset)
 
     turns = list(
         (

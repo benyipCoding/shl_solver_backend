@@ -19,6 +19,7 @@ from app.services.karat.seed_pack_devops_junior import DEVOPS_JUNIOR_SEED_SETS
 from app.services.karat.seed_pack_frontend import FRONTEND_EXTRA_SEED_SETS
 from app.services.karat.seed_pack_frontend_junior import FRONTEND_JUNIOR_SEED_SETS
 from app.services.karat.seed_debug_variants import SEED_DEBUG_VARIANTS
+from app.services.karat.seed_discussion_extra import SEED_EXTRA_DISCUSSIONS
 from app.services.karat.seed_questions_extended import EXTENDED_SEED_QUESTION_SETS
 from app.services.karat.seed_questions_zh import SEED_TRANSLATIONS_ZH
 
@@ -2930,6 +2931,15 @@ def _merge_zh_overlay(slug: str, blueprint: dict) -> dict:
                 part["prompt_markdown_zh"] = tr.get("prompt_markdown_zh", "")
                 part["glossary_zh"] = tr.get("glossary_zh", {})
                 part["hint_ladder_zh"] = tr.get("hint_ladder_zh", [])
+
+    extra_dqs = SEED_EXTRA_DISCUSSIONS.get(slug) or []
+    if extra_dqs:
+        existing_dqs = list(merged.get("discussion_questions") or [])
+        existing_ids = {dq.get("id") for dq in existing_dqs if isinstance(dq, dict)}
+        for extra_dq in extra_dqs:
+            if extra_dq.get("id") not in existing_ids:
+                existing_dqs.append(copy.deepcopy(extra_dq))
+        merged["discussion_questions"] = existing_dqs
 
     debug_parts = SEED_DEBUG_VARIANTS.get(slug) or {}
     if debug_parts:

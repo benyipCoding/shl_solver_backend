@@ -90,6 +90,9 @@ class KaratSession(Base, TimestampMixin):
     total_tokens = Column(Integer, default=0, nullable=False)
     eval_task_id = Column(String(36), index=True, nullable=True)
     latest_code_by_part = Column(JSON, default=dict, nullable=False)
+    session_plan_json = Column(JSON, nullable=True)
+    share_token = Column(String(64), unique=True, index=True, nullable=True)
+    shared_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class KaratTranscriptTurn(Base, TimestampMixin):

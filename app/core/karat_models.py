@@ -15,7 +15,15 @@ KARAT_BETA_GPT_ONLY = True
 
 KaratDomain = Literal["backend", "frontend", "data", "devops", "qa", "ml_ai"]
 KaratLevel = Literal["junior", "mid", "senior"]
-KaratTemplateType = Literal["standard_60", "coding_50", "sprint_30"]
+KaratTemplateType = Literal[
+    "coding_1",
+    "coding_2",
+    "coding_3",
+    "standard_60",
+    "coding_50",
+    "sprint_30",
+]
+DEFAULT_KARAT_TEMPLATE: KaratTemplateType = "coding_1"
 KaratInterviewLanguage = Literal["en", "zh"]
 KaratMode = Literal["practice", "exam"]
 KaratCodingStyle = Literal["greenfield", "debug_modify"]
@@ -29,6 +37,7 @@ KaratLanguage = Literal["python", "javascript", "typescript", "java", "go", "sql
 class KaratTemplateConfig:
     key: KaratTemplateType
     label: str
+    max_coding_parts: int
     duration_seconds: int
     discussion_minutes: int
     coding_minutes: int
@@ -36,35 +45,79 @@ class KaratTemplateConfig:
     description: str
 
 
+# Active templates exposed in the Lobby ("代码题数量": 1~3 道，默认 1 道)
 KARAT_TEMPLATES: dict[str, KaratTemplateConfig] = {
-    "standard_60": KaratTemplateConfig(
-        key="standard_60",
-        label="标准全真 60 分钟（问答 + 递进实操）",
+    "coding_1": KaratTemplateConfig(
+        key="coding_1",
+        label="1 道代码题（默认 · 45 分钟）",
+        max_coding_parts=1,
+        duration_seconds=2700,
+        discussion_minutes=15,
+        coding_minutes=30,
+        has_discussion=True,
+        description="贴近真实单题 Karat 节奏：约 15 分钟跨题池混抽 3 道技术问答 + 从本套题 Part 1/2/3 与双代码题型中交叉随机抽 1 道（单套题 6 种组合不重样）。",
+    ),
+    "coding_2": KaratTemplateConfig(
+        key="coding_2",
+        label="2 道递进代码题（55 分钟）",
+        max_coding_parts=2,
+        duration_seconds=3300,
+        discussion_minutes=15,
+        coding_minutes=40,
+        has_discussion=True,
+        description="进阶模拟：约 15 分钟跨题池混抽 3 道技术问答 + 从 Part 1/2/3 中随机组合 2 道递进编程题，兼顾广度与深度。",
+    ),
+    "coding_3": KaratTemplateConfig(
+        key="coding_3",
+        label="3 道递进代码题（60 分钟）",
+        max_coding_parts=3,
         duration_seconds=3600,
         discussion_minutes=15,
-        coding_minutes=42,
+        coding_minutes=45,
         has_discussion=True,
-        description="最贴近真实 Karat 面试：3 分钟热身 + 15 分钟英文专业问答 + 40 分钟 3 阶段递进编码 + 2 分钟收尾。",
+        description="高强度拉满模拟：约 15 分钟跨题池混抽 3 道技术问答 + Part 1 → Part 2 → Part 3 全三阶段递进实操编码。",
+    ),
+}
+
+# Backwards-compatible legacy templates for existing historical sessions in DB
+LEGACY_KARAT_TEMPLATES: dict[str, KaratTemplateConfig] = {
+    "standard_60": KaratTemplateConfig(
+        key="standard_60",
+        label="标准全真 60 分钟（3 道递进代码题）",
+        max_coding_parts=3,
+        duration_seconds=3600,
+        discussion_minutes=15,
+        coding_minutes=45,
+        has_discussion=True,
+        description="兼容历史 60 分钟模板：15 分钟技术问答 + 3 阶段递进编程。",
     ),
     "coding_50": KaratTemplateConfig(
         key="coding_50",
-        label="高强度编程 50 分钟（纯递进编码）",
+        label="纯编程 50 分钟（3 道递进代码题）",
+        max_coding_parts=3,
         duration_seconds=3000,
         discussion_minutes=0,
         coding_minutes=47,
-        has_discussion=True if False else False,
-        description="跳过领域概念问答，直接进入 3 阶段递进实操编码，适合大厂纯算法/工程代码轮模拟。",
+        has_discussion=False,
+        description="兼容历史纯编程模板：跳过技术问答，直接进入 3 阶段递进实操编码。",
     ),
     "sprint_30": KaratTemplateConfig(
         key="sprint_30",
-        label="快速演练 30 分钟（轻量口语 + 编码）",
+        label="快速演练 30 分钟（2 道代码题）",
+        max_coding_parts=2,
         duration_seconds=1800,
         discussion_minutes=8,
         coding_minutes=20,
         has_discussion=True,
-        description="适合日常碎片化练习英文审题、口语表达与解题节奏，覆盖 1 道问答 + 前 2 个编码子问。",
+        description="兼容历史 30 分钟快速模板：8 分钟技术问答 + 前 2 个编码子问。",
     ),
 }
+
+
+def get_karat_template(template_type: str | None) -> KaratTemplateConfig | None:
+    if not template_type:
+        return KARAT_TEMPLATES[DEFAULT_KARAT_TEMPLATE]
+    return KARAT_TEMPLATES.get(template_type) or LEGACY_KARAT_TEMPLATES.get(template_type)
 
 KARAT_DOMAINS = [
     {
