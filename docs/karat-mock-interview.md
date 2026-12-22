@@ -23,7 +23,29 @@ curl http://127.0.0.1:2000/api/v2/runtimes
 python -m alembic upgrade head
 ```
 
-首次请求 `/api_v1/karat/options` 或创建场次时，系统会自动幂等初始化内置的 6 套前/后端种子题单（3 套后端 + 3 套前端，覆盖 Junior/Mid/Senior）。
+后端推送到 `main` 后，`.github/workflows/deploy.yml` 会在 VM 重建后端容器并执行 `alembic upgrade head`。数据迁移 `a62bd70e913f` 将 10 套数据分析与数据工程题写入 `karat_question_sets`，无需先访问备考大厅。相同 `slug` 的记录会跳过插入，已有场次和自定义题目不受影响。回退迁移时保留题目，避免破坏历史场次引用。
+
+这批题的发布版本在 `app/services/karat/seed_data_v1/`。迁移和应用共用这一份数据。后续新增题包请单独建版本。访问 `/api_v1/karat/options` 或创建场次时，应用仍会补齐缺失的内置套题。
+
+| 新增套题 | Junior | Mid-Level | Senior |
+| --- | --- | --- | --- |
+| SQL | 咖啡店小票、配送时效 | 实验转化、库存流水 | 订阅区间 |
+| Python | 客户问卷、回款对账 | 冷链监测、商品变更 | 套餐历史归因 |
+
+在原有两套数据题的环境中，迁移后有 12 套已验证的内置数据题。SQL 和 Python 各 6 套。以下查询可核对结果，不计入 AI 生成的套题。
+
+```sql
+SELECT blueprint_json -> 'supported_languages' ->> 0 AS language, level, COUNT(*) AS sets
+FROM karat_question_sets
+WHERE domain = 'data' AND is_seeded AND verification_status = 'verified' AND deleted_at IS NULL
+GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+每种语言应有 Junior 2 套、Mid-Level 3 套、Senior 1 套。开发环境可用以下命令在 Piston 沙箱验证数据、QA 和 ML 题包的参考答案及排错代码。
+
+```bash
+python scripts/verify_debug_variants.py --pack extended --check-ref
+```
 
 ## 3. 环境变量配置（`.env`）
 

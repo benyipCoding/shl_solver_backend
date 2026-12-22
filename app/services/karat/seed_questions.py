@@ -1,11 +1,4 @@
-"""High-fidelity Karat-style progressive seed question sets (Backend + Frontend).
-
-Each question set includes:
-- 2 realistic English technical discussion questions with rubric key points & follow-ups
-- 3 progressive coding parts (Part 1 -> Part 2 -> Part 3) with dense realistic English
-  problem statements, reading traps, English-only glossary terms, starter code,
-  verified reference solutions, visible tests, hidden tests, and a 3-step hint ladder.
-"""
+"""Registry and idempotent loading of built-in Karat question sets."""
 from __future__ import annotations
 
 from sqlalchemy import select
@@ -13,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.karat import KaratQuestionSet
 from app.services.karat.seed_compiled import add_compiled_variants
+from app.services.karat.seed_data_v1 import DATA_SEED_SETS
 from app.services.karat.seed_pack_backend import BACKEND_EXTRA_SEED_SETS
 from app.services.karat.seed_pack_backend_junior import BACKEND_JUNIOR_SEED_SETS
 from app.services.karat.seed_pack_devops import DEVOPS_EXTRA_SEED_SETS
@@ -2957,7 +2951,7 @@ def _merge_zh_overlay(slug: str, blueprint: dict) -> dict:
 
 
 def get_all_seed_question_sets() -> list[dict]:
-    """Return all built-in Karat seed sets across all 6 Engineering Tracks (48 total)."""
+    """Return built-in Karat sets across all six engineering tracks."""
     return (
         list(SEED_QUESTION_SETS)
         + list(BACKEND_JUNIOR_SEED_SETS)
@@ -2967,6 +2961,7 @@ def get_all_seed_question_sets() -> list[dict]:
         + list(EXTENDED_SEED_QUESTION_SETS)
         + list(DEVOPS_JUNIOR_SEED_SETS)
         + list(DEVOPS_EXTRA_SEED_SETS)
+        + DATA_SEED_SETS
     )
 
 

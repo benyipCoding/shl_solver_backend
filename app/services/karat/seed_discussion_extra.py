@@ -1,4 +1,4 @@
-"""Third bilingual technical discussion question (dq_3) overlay for all 48 Karat seed sets.
+"""Third bilingual technical discussion question (dq_3) for sets with two embedded questions.
 
 Ensures every built-in Karat question set across all 6 Engineering Tracks (Backend, Frontend,
 DevOps, Data, QA, ML/AI) includes at least 3 distinct, non-overlapping technical discussion

@@ -1,6 +1,7 @@
 """Comprehensive unit & integration tests for the Karat Mock Interview backend module."""
 from __future__ import annotations
 
+from collections import Counter
 import json
 from types import SimpleNamespace
 import unittest
@@ -42,6 +43,7 @@ from app.services.karat.orchestrator import (
     pop_ready_sentences,
 )
 from app.services.karat.sandbox import HARNESS_SENTINEL, KaratSandboxService
+from app.services.karat.seed_data_v1 import DATA_SEED_SETS
 from app.services.karat.seed_questions import (
     SEED_QUESTION_SETS,
     ensure_seed_question_sets,
@@ -169,7 +171,8 @@ class KaratParserAndCalibrationTest(unittest.TestCase):
         from app.services.karat.seed_questions import _merge_zh_overlay
 
         all_seeds = get_all_seed_question_sets()
-        self.assertEqual(len(all_seeds), 48)
+        self.assertEqual(len(all_seeds), 58)
+        self.assertEqual(len({item["slug"] for item in all_seeds}), len(all_seeds))
         domains = {item["domain"] for item in all_seeds}
         self.assertEqual(domains, {"backend", "frontend", "data", "devops", "qa", "ml_ai"})
         for item in all_seeds:
@@ -185,6 +188,40 @@ class KaratParserAndCalibrationTest(unittest.TestCase):
                 self.assertTrue(dq.prompt_en.strip() and dq.prompt_zh.strip(), f"Missing bilingual prompt in {item['slug']} {dq.id}")
                 self.assertGreaterEqual(len(dq.key_points), 2, f"Too few key_points in {item['slug']} {dq.id}")
             self.assertEqual(len(bp.coding_parts), 3)
+
+    def test_data_release_has_balanced_levels_and_standalone_parts(self):
+        distribution = Counter()
+        topics = set()
+        for item in DATA_SEED_SETS:
+            bp = KaratBlueprint.model_validate(item["blueprint"])
+            self.assertEqual(bp.domain, "data")
+            lang, = bp.supported_languages
+            distribution[lang, bp.level] += 1
+            self.assertTrue(bp.title_zh and bp.summary_en and bp.summary_zh)
+            self.assertEqual(len(bp.discussion_questions), 3)
+            topics.update(dq.topic for dq in bp.discussion_questions)
+            self.assertEqual([p.part_number for p in bp.coding_parts], [1, 2, 3])
+            for p in bp.coding_parts:
+                with self.subTest(slug=item["slug"], part=p.part_number):
+                    self.assertTrue(p.title_zh and p.prompt_markdown_zh and p.prompt_markdown_en)
+                    self.assertTrue(p.debug_task_note_en and p.debug_task_note_zh and p.debug_bugs_rubric)
+                    self.assertEqual((len(p.hint_ladder), len(p.hint_ladder_zh)), (3, 3))
+                    self.assertEqual(len({p.starter_code[lang], p.debug_starter_code[lang], p.reference_solution[lang]}), 3)
+                    self.assertGreaterEqual(len(p.visible_tests), 2)
+                    self.assertGreaterEqual(len(p.hidden_tests), 2)
+                    tests = p.visible_tests + p.hidden_tests
+                    self.assertEqual(len({tc.name for tc in tests}), len(tests))
+                    if lang == "sql":
+                        self.assertTrue(all(tc.mode == "sql" and tc.sql_setup_sql for tc in tests))
+                        self.assertEqual(p.sql_setup_sql, p.visible_tests[0].sql_setup_sql)
+                    else:
+                        self.assertTrue(all(tc.mode == "function" for tc in tests))
+                        self.assertIn(p.entry_function[lang], p.starter_code[lang])
+        self.assertEqual(len(topics), 30)
+        self.assertEqual(distribution, {
+            (lang, level): count for lang in ("sql", "python")
+            for level, count in (("junior", 2), ("mid", 2), ("senior", 1))
+        })
 
 
 class KaratSandboxParsingTest(unittest.IsolatedAsyncioTestCase):
@@ -315,6 +352,31 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(loaded.language, "java")
                 self.assertIn("java", loaded.supported_languages)
                 self.assertEqual(loaded.unlocked_parts[0].starter_code["java"], detail.latest_code_by_part["1"])
+
+    async def test_data_sets_available_after_seed_sync_in_both_coding_styles(self):
+        options = await self.orchestrator.list_question_sets(self.db, "data")
+        by_slug = {q["slug"]: q for q in options}
+        self.assertEqual(len(by_slug), 12)
+        for item in DATA_SEED_SETS:
+            q = by_slug[item["slug"]]
+            language, = q["supported_languages"]
+            for style in ("greenfield", "debug_modify"):
+                with self.subTest(slug=q["slug"], style=style):
+                    detail = await self.orchestrator.create_session(
+                        self.db, 1, CreateKaratSessionPayload(
+                            question_set_id=q["id"], domain="data", level=q["level"],
+                            template_type="coding_3", language=language, coding_style=style,
+                        ),
+                    )
+                    self.assertEqual(detail.question_set_id, q["id"])
+                    self.assertEqual(detail.coding_style, style)
+                    self.assertEqual(detail.total_discussions, 3)
+                    key = "debug_starter_code" if style == "debug_modify" else "starter_code"
+                    expected = {
+                        str(p["part_number"]): p[key][language]
+                        for p in item["blueprint"]["coding_parts"]
+                    }
+                    self.assertEqual(detail.latest_code_by_part, expected)
 
     async def test_explicit_set_and_redo_never_replace_selected_language(self):
         sets = await self.orchestrator.list_question_sets(self.db, "data")

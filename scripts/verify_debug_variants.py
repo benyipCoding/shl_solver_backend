@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import importlib
 import sys
 from pathlib import Path
 
@@ -30,13 +29,16 @@ if str(ROOT) not in sys.path:
 
 from app.schemas.karat import KaratBlueprint
 from app.services.karat.sandbox import karat_sandbox_service
-from app.services.karat.seed_questions import get_all_seed_question_sets
+from app.services.karat.seed_questions import (
+    _merge_zh_overlay,
+    get_all_seed_question_sets,
+)
 
 PACK_SPECS = {
-    "backend": ("app.services.karat.seed_debug_backend", "DEBUG_VARIANTS_BACKEND", {"backend"}),
-    "frontend": ("app.services.karat.seed_debug_frontend", "DEBUG_VARIANTS_FRONTEND", {"frontend"}),
-    "devops": ("app.services.karat.seed_debug_devops", "DEBUG_VARIANTS_DEVOPS", {"devops"}),
-    "extended": ("app.services.karat.seed_debug_extended", "DEBUG_VARIANTS_EXTENDED", {"data", "qa", "ml_ai"}),
+    "backend": {"backend"},
+    "frontend": {"frontend"},
+    "devops": {"devops"},
+    "extended": {"data", "qa", "ml_ai"},
 }
 
 CRASH_MARKERS = (
@@ -65,10 +67,7 @@ def _has_syntax_or_crash_error(stderr: str, cases: list) -> str | None:
 
 
 async def verify_pack(pack_name: str, check_ref: bool = False, slugs_filter: set[str] | None = None) -> tuple[int, list[str]]:
-    mod_name, attr_name, domains = PACK_SPECS[pack_name]
-    mod = importlib.import_module(mod_name)
-    variants: dict[str, dict[int, dict]] = getattr(mod, attr_name)
-
+    domains = PACK_SPECS[pack_name]
     all_sets = [s for s in get_all_seed_question_sets() if s["domain"] in domains]
     if slugs_filter:
         all_sets = [s for s in all_sets if s["slug"] in slugs_filter]
@@ -78,31 +77,23 @@ async def verify_pack(pack_name: str, check_ref: bool = False, slugs_filter: set
 
     for item in all_sets:
         slug = item["slug"]
-        bp = KaratBlueprint.model_validate(item["blueprint"])
-        slug_var = variants.get(slug)
-        if not slug_var:
-            failures.append(f"[{slug}] Missing entirely from {mod_name}.{attr_name}")
-            continue
+        # Match the runtime, including inline debug code and language overlays.
+        bp = KaratBlueprint.model_validate(_merge_zh_overlay(slug, item["blueprint"]))
 
         for part in bp.coding_parts:
             pnum = part.part_number
-            pvar = slug_var.get(pnum)
-            if not pvar:
-                failures.append(f"[{slug} P{pnum}] Missing part {pnum} entry")
-                continue
-
-            if not (pvar.get("debug_task_note_en") or "").strip():
+            if not part.debug_task_note_en.strip():
                 failures.append(f"[{slug} P{pnum}] Missing debug_task_note_en")
-            if not (pvar.get("debug_task_note_zh") or "").strip():
+            if not part.debug_task_note_zh.strip():
                 failures.append(f"[{slug} P{pnum}] Missing debug_task_note_zh")
-            if not pvar.get("debug_bugs_rubric"):
+            if not part.debug_bugs_rubric:
                 failures.append(f"[{slug} P{pnum}] Missing debug_bugs_rubric")
 
-            dbg_map = pvar.get("debug_starter_code") or {}
             for lang in bp.supported_languages:
                 if lang not in part.starter_code:
+                    failures.append(f"[{slug} P{pnum} {lang}] Missing starter_code")
                     continue
-                code = (dbg_map.get(lang) or "").strip()
+                code = (part.debug_starter_code.get(lang) or "").strip()
                 ref = (part.reference_solution.get(lang) or "").strip()
                 entry_fn = part.entry_function.get(lang, "")
 
@@ -129,8 +120,11 @@ async def verify_pack(pack_name: str, check_ref: bool = False, slugs_filter: set
                 if crash:
                     failures.append(f"[{slug} P{pnum} {lang}] crash/syntax error -> {crash}")
                     continue
-                if vis_res.total_tests == 0:
-                    failures.append(f"[{slug} P{pnum} {lang}] 0 visible tests ran (stderr={vis_res.stderr[:120]})")
+                if any(c.error for c in vis_res.cases):
+                    failures.append(f"[{slug} P{pnum} {lang}] debug code raised a runtime error")
+                    continue
+                if not vis_res.total_tests or vis_res.total_tests != len(part.visible_tests):
+                    failures.append(f"[{slug} P{pnum} {lang}] incomplete visible test run (stderr={vis_res.stderr[:120]})")
                     continue
                 if vis_res.passed_tests >= vis_res.total_tests:
                     failures.append(
@@ -148,7 +142,7 @@ async def verify_pack(pack_name: str, check_ref: bool = False, slugs_filter: set
                         test_cases=all_tests,
                         sql_setup_sql=part.sql_setup_sql,
                     )
-                    if ref_res.passed_tests != ref_res.total_tests:
+                    if ref_res.timed_out or ref_res.passed_tests != len(all_tests):
                         failures.append(
                             f"[{slug} P{pnum} {lang}] reference_solution FAILED {ref_res.passed_tests}/{ref_res.total_tests}"
                         )

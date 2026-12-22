@@ -1,4 +1,4 @@
-"""Registry aggregating Debug & Modify starter-code overlays for all 48 Karat seed sets."""
+"""Debug starter overlays for sets that do not already include them inline."""
 from __future__ import annotations
 
 from typing import Any
