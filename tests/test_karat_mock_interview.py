@@ -1209,6 +1209,104 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("复制题干", admin_detail.suspicious_chains[0])
         self.assertIn("外部粘贴", admin_detail.suspicious_chains[0])
 
+    async def test_dual_coding_style_random_greenfield_debug_modify_and_anti_inflation(self):
+        from app.prompts.karat_interviewer import (
+            build_interviewer_context_block,
+            get_interviewer_system_prompt,
+        )
+        from app.services.karat.admin_analytics import karat_admin_analytics_service
+        from app.services.karat.evaluator import _run_hidden_test_audit
+
+        # 1. Explicit debug_modify loads debug_starter_code & debug_task_note (not blank starter)
+        dbg_detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="coding_50",
+                interview_language="zh",
+                mode="practice",
+                coding_style="debug_modify",
+                language="python",
+            ),
+        )
+        self.assertEqual(dbg_detail.coding_style, "debug_modify")
+        started_dbg = await self.orchestrator.start_session(self.db, dbg_detail.session_uid, user_id=1)
+        self.assertEqual(started_dbg.unlocked_part, 1)
+        p1_view = started_dbg.unlocked_parts[0]
+        self.assertTrue(bool(p1_view.debug_task_note))
+
+        # Check starter code in debug_modify is the buggy code, distinct from empty greenfield starter
+        gf_detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="coding_50",
+                interview_language="zh",
+                mode="practice",
+                coding_style="greenfield",
+                language="python",
+                question_set_id=dbg_detail.question_set_id,
+            ),
+        )
+        self.assertEqual(gf_detail.coding_style, "greenfield")
+        self.assertNotEqual(
+            dbg_detail.latest_code_by_part["1"].strip(),
+            gf_detail.latest_code_by_part["1"].strip(),
+        )
+
+        # 2. Random coding_style resolves to either greenfield or debug_modify cleanly
+        rand_detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="coding_50",
+                coding_style="random",
+                language="python",
+            ),
+        )
+        self.assertIn(rand_detail.coding_style, ("greenfield", "debug_modify"))
+
+        # 3. Interviewer prompt & context include debug rubric in debug_modify mode
+        sys_prompt = get_interviewer_system_prompt("zh", "debug_modify")
+        self.assertIn("已有代码理解、排错与改造", sys_prompt)
+        qset_row = await self.db.get(KaratQuestionSet, dbg_detail.question_set_id)
+        ctx_block = build_interviewer_context_block(
+            domain="backend",
+            level="mid",
+            mode="practice",
+            phase="CODING_P1",
+            elapsed_seconds=60,
+            duration_seconds=3000,
+            unlocked_part=1,
+            discussion_index=0,
+            blueprint=qset_row.blueprint_json,
+            current_code=dbg_detail.latest_code_by_part["1"],
+            language="python",
+            interview_language="zh",
+            coding_style="debug_modify",
+        )
+        self.assertIn("DEBUG & MODIFY MODE CONTEXT", ctx_block)
+        self.assertIn("Candidate Has Started Modifying Code Beyond Starter Template: False", ctx_block)
+
+        # 4. Anti-inflation: leaving debug_starter_code untouched counts as attempted=False!
+        bp = KaratBlueprint.model_validate(qset_row.blueprint_json)
+        audit = await _run_hidden_test_audit(
+            bp, "python", dbg_detail.latest_code_by_part, coding_style="debug_modify"
+        )
+        self.assertFalse(audit["1"]["attempted"])
+
+        # 5. CMS Overview tracks coding_style_breakdown
+        ov = await karat_admin_analytics_service.get_overview(self.db, days=30)
+        style_keys = {b.key for b in ov.coding_style_breakdown}
+        self.assertIn("debug_modify", style_keys)
+        self.assertIn("greenfield", style_keys)
+
     async def test_soft_delete_hides_from_history_and_reopens_question_for_auto_pick(self):
         detail = await self.orchestrator.create_session(
             self.db,

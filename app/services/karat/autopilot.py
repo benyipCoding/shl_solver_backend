@@ -157,9 +157,11 @@ async def generate_admin_autopilot_response(
             raise LookupError(f"Coding part {part_num} not found")
 
         lang = payload.language or session.language
+        coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
         context_obj: dict[str, Any] = {
             "quality_tier": payload.quality,
             "interview_language": interview_lang,
+            "coding_style": coding_style,
             "domain": session.domain,
             "level": session.level,
             "language": lang,
@@ -169,7 +171,12 @@ async def generate_admin_autopilot_response(
             if interview_lang == "zh" and part.prompt_markdown_zh
             else part.prompt_markdown_en,
             "entry_function": part.entry_function.get(lang, ""),
-            "starter_code": part.starter_code.get(lang, ""),
+            "starter_code": (
+                part.debug_starter_code.get(lang) or part.starter_code.get(lang, "")
+                if coding_style == "debug_modify"
+                else part.starter_code.get(lang, "")
+            ),
+            "debug_bugs_rubric": part.debug_bugs_rubric if coding_style == "debug_modify" else [],
             "reference_solution": part.reference_solution.get(lang, ""),
             "visible_tests": [t.model_dump() for t in part.visible_tests],
             "expected_complexity": part.expected_complexity,
@@ -251,14 +258,17 @@ async def generate_admin_autopilot_response(
             part = next((p for p in bp.coding_parts if p.part_number == part_num), None)
             if part:
                 lang = payload.language or session.language
+                coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
                 phase_context["current_coding_part"] = {
                     "part_number": part.part_number,
+                    "coding_style": coding_style,
                     "title": part.title_zh if interview_lang == "zh" and part.title_zh else part.title,
                     "prompt": part.prompt_markdown_zh
                     if interview_lang == "zh" and part.prompt_markdown_zh
                     else part.prompt_markdown_en,
                     "expected_complexity": part.expected_complexity,
                     "reading_traps": part.reading_traps,
+                    "debug_bugs_rubric": part.debug_bugs_rubric if coding_style == "debug_modify" else [],
                     "reference_solution": part.reference_solution.get(lang, ""),
                     "candidate_current_code": (payload.current_code or "")[:3000],
                 }

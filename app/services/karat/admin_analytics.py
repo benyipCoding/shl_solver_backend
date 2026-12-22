@@ -265,6 +265,7 @@ class KaratAdminAnalyticsService:
         rec_counts: dict[str, int] = defaultdict(int)
         lang_counts: dict[str, int] = defaultdict(int)
         mode_counts: dict[str, int] = defaultdict(int)
+        coding_style_counts: dict[str, int] = defaultdict(int)
         prog_lang_counts: dict[str, int] = defaultdict(int)
 
         domain_bucket: dict[str, dict[str, Any]] = defaultdict(
@@ -338,6 +339,7 @@ class KaratAdminAnalyticsService:
             iv_lang = getattr(s, "interview_language", "en") or "en"
             lang_counts[iv_lang] += 1
             mode_counts[s.mode or "practice"] += 1
+            coding_style_counts[getattr(s, "coding_style", "greenfield") or "greenfield"] += 1
             prog_lang_counts[s.language or "python"] += 1
 
             dbkt = domain_bucket[s.domain]
@@ -574,6 +576,14 @@ class KaratAdminAnalyticsService:
             mode_breakdown=_make_buckets(
                 mode_counts,
                 {"practice": "备考训练 (Practice)", "exam": "全真无字幕 (Exam)"},
+                total_sessions,
+            ),
+            coding_style_breakdown=_make_buckets(
+                coding_style_counts,
+                {
+                    "greenfield": "从零递进实现 (Greenfield)",
+                    "debug_modify": "已有代码排错改造 (Debug & Modify)",
+                },
                 total_sessions,
             ),
             programming_language_breakdown=_make_buckets(
@@ -1259,6 +1269,7 @@ class KaratAdminAnalyticsService:
             template_type=s.template_type,
             interview_language=iv_lang,
             mode=s.mode,
+            coding_style=getattr(s, "coding_style", "greenfield") or "greenfield",
             language=s.language,
             phase=s.phase,
             unlocked_part=int(s.unlocked_part or 0),

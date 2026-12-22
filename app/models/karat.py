@@ -68,6 +68,9 @@ class KaratSession(Base, TimestampMixin):
     template_type = Column(String(50), default="standard_60", nullable=False)
     interview_language = Column(String(10), default="en", nullable=False)  # en | zh
     mode = Column(String(30), default="practice", nullable=False)  # practice | exam
+    coding_style = Column(
+        String(30), default="greenfield", server_default="greenfield", nullable=False
+    )  # greenfield | debug_modify
     accent = Column(String(20), default="us", nullable=False)
     speech_rate = Column(String(20), default="normal", nullable=False)
     language = Column(String(30), default="python", nullable=False)

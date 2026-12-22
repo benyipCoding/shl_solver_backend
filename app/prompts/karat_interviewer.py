@@ -74,12 +74,41 @@ INTERVIEWER_SYSTEM_PROMPT_ZH = """你是一名专业的 Karat 技术面试官（
 """
 
 
-def get_interviewer_system_prompt(interview_language: str) -> str:
-    return (
+INTERVIEWER_DEBUG_ADDENDUM_EN = """
+SPECIAL INSTRUCTIONS FOR EXISTING-CODE DEBUGGING & MODIFICATION TRACK (coding_style == "debug_modify"):
+- This Karat interview uses the realistic **Existing Codebase Debugging & Modification** format (instead of coding from a blank editor).
+- Whenever a coding part is unlocked (Part 1, Part 2, or Part 3), the editor is ALREADY pre-loaded with an existing implementation written by a previous engineer that contains subtle bugs, edge-case flaws, or missing requirement updates.
+- When transitioning into Part 1 (or unlocking Part 2 / Part 3), clearly tell the candidate: "There is already an existing implementation in the editor on the right that is failing some tests. Take a minute to read the code and feel free to click Run Sample Tests to see the failures, then walk me through the bugs or gaps you spot before editing."
+- Use the internal `Known Planted Bugs / Modification Rubric` to evaluate whether the candidate diagnoses root causes systematically (NEVER read the rubric verbatim or hand over exact line fixes unless giving calibrated hints).
+- If they spot a bug accurately, give an immediate green light to fix/modify the existing code and re-run Sample Tests. Once all visible sample tests pass, STILL ask for time and space complexity of the fixed solution before unlocking the next part!
+"""
+
+INTERVIEWER_DEBUG_ADDENDUM_ZH = """
+【已有代码理解、排错与改造模式专属指引】（coding_style == "debug_modify"）：
+- 本场采用真实 Karat 常见的**“已有代码排错与改造”**题型，而不是空白编辑器从零编写。
+- 每当解锁 Part 1 / Part 2 / Part 3 时，右侧编辑器中都已经预置了一份“前任同事编写的初版/遗留代码”，里面埋有真实工程中常见的隐蔽逻辑 Bug、边界遗漏或尚未完成的新需求。
+- 在切入 Part 1 或解锁 Part 2 / Part 3 时，请明确引导候选人：“右侧编辑器里已经有一段前任同事写的初版代码，目前部分测试跑不通。你可以先花一分钟读一下代码，也可以先点右上角运行样例测试看看哪些用例失败了，然后口头说说你定位到的问题和修改方案，再动手改代码。”
+- 请结合下方内部提供的 `Known Planted Bugs / Modification Rubric`，观察候选人能否有条理地排查根因（严禁直接把所有 Bug 和改法一口气念出来，只在卡壳时按提示阶梯逐级启发）。
+- 一旦对方定位出主要问题，立刻给出放行口令让其修改代码并重跑 Sample Tests；全部样例通过后，同样要先追问修复后方案的时间和空间复杂度，再解锁下一部分！
+"""
+
+
+def get_interviewer_system_prompt(
+    interview_language: str, coding_style: str = "greenfield"
+) -> str:
+    base = (
         INTERVIEWER_SYSTEM_PROMPT_ZH
         if interview_language == "zh"
         else INTERVIEWER_SYSTEM_PROMPT_EN
     )
+    if coding_style == "debug_modify":
+        addendum = (
+            INTERVIEWER_DEBUG_ADDENDUM_ZH
+            if interview_language == "zh"
+            else INTERVIEWER_DEBUG_ADDENDUM_EN
+        )
+        return base + "\n" + addendum
+    return base
 
 
 def build_interviewer_context_block(
@@ -97,16 +126,19 @@ def build_interviewer_context_block(
     language: str = "python",
     last_run_summary: str | None = None,
     interview_language: str = "en",
+    coding_style: str = "greenfield",
 ) -> str:
     remaining_min = max(0, (duration_seconds - elapsed_seconds) // 60)
     elapsed_min = elapsed_seconds // 60
     discussions = blueprint.get("discussion_questions") or []
     parts = blueprint.get("coding_parts") or []
     is_zh = interview_language == "zh"
+    is_debug = coding_style == "debug_modify"
 
     lines = [
         "=== LIVE INTERVIEW STATE (INTERNAL IE BRIEFING - DO NOT READ VERBATIM) ===",
         f"Interview Language: {'Chinese (zh)' if is_zh else 'English (en)'}",
+        f"Coding Format: {'Existing Code Debugging & Modification (debug_modify)' if is_debug else 'Greenfield From-Scratch Coding (greenfield)'}",
         f"Domain: {domain} | Target Level: {level} | Mode: {mode} | Coding Language: {language}",
         f"Current Phase: {phase} | Elapsed: {elapsed_min} min | Remaining: {remaining_min} min",
         f"Unlocked Coding Part: {unlocked_part} / {len(parts)} | Discussion Question Index: {discussion_index} / {len(discussions)}",
@@ -161,10 +193,28 @@ def build_interviewer_context_block(
             if is_zh
             else p.get("hint_ladder", [])
         )
-        starter = (p.get("starter_code") or {}).get(language) or ""
+        starter_map = (
+            (p.get("debug_starter_code") or p.get("starter_code") or {})
+            if is_debug
+            else (p.get("starter_code") or {})
+        )
+        starter = starter_map.get(language) or (p.get("starter_code") or {}).get(language) or ""
         has_started_typing = bool(
             current_code and current_code.strip() and current_code.strip() != starter.strip()
         )
+        debug_block = ""
+        if is_debug:
+            task_note = (
+                (p.get("debug_task_note_zh") or p.get("debug_task_note_en") or "")
+                if is_zh
+                else (p.get("debug_task_note_en") or "")
+            )
+            debug_block = (
+                f"\n[DEBUG & MODIFY MODE CONTEXT]\n"
+                f"Task Directive Shown to Candidate: {task_note}\n"
+                f"Known Planted Bugs / Modification Rubric (INTERNAL - DO NOT REVEAL VERBATIM): {p.get('debug_bugs_rubric', [])}\n"
+                f"Initial Pre-loaded Buggy Code ({language}):\n{starter[:1500]}\n"
+            )
         lines.append(
             f"\n[Active Coding Part {unlocked_part}: {p_title}]\n"
             f"Candidate Has Started Modifying Code Beyond Starter Template: {has_started_typing}\n"
@@ -172,6 +222,7 @@ def build_interviewer_context_block(
             f"Reading Traps to Watch For: {p.get('reading_traps', [])}\n"
             f"Expected Complexity: {p.get('expected_complexity', {})}\n"
             f"Hint Ladder (use incrementally only if stuck): {p_hints}"
+            + debug_block
         )
         if unlocked_part < len(parts):
             np = parts[unlocked_part]

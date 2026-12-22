@@ -52,6 +52,21 @@ async def verify_blueprint_in_sandbox(bp: KaratBlueprint) -> tuple[bool, list[st
                     f"Part {part.part_number} ({lang}) passed {res.passed_tests}/{res.total_tests}: "
                     + "; ".join(f"{c.name}({c.error or c.actual})" for c in failed[:3])
                 )
+            # Also verify optional debug_starter_code runs cleanly & fails at least 1 visible test
+            dbg_code = (part.debug_starter_code.get(lang) or "").strip()
+            if dbg_code and part.visible_tests:
+                dbg_res = await karat_sandbox_service.run_structured_tests(
+                    language=lang,
+                    code=dbg_code,
+                    entry_function=part.entry_function[lang],
+                    test_cases=part.visible_tests,
+                    sql_setup_sql=part.sql_setup_sql,
+                )
+                if dbg_res.timed_out or dbg_res.total_tests == 0 or dbg_res.passed_tests >= dbg_res.total_tests:
+                    errors.append(
+                        f"Part {part.part_number} ({lang}) debug_starter_code must run cleanly and fail >= 1 visible test "
+                        f"(got {dbg_res.passed_tests}/{dbg_res.total_tests})"
+                    )
     return len(errors) == 0, errors
 
 

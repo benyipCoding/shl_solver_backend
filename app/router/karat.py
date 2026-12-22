@@ -24,6 +24,7 @@ from app.core.karat_models import (
     DEFAULT_KARAT_INTERVIEWER_MODEL,
     KARAT_ACCENTS,
     KARAT_BETA_GPT_ONLY,
+    KARAT_CODING_STYLES,
     KARAT_DOMAINS,
     KARAT_GPT_MODELS,
     KARAT_INTERVIEW_LANGUAGES,
@@ -138,6 +139,7 @@ async def get_karat_options(db: AsyncSession = Depends(get_db)):
         data={
             "domains": KARAT_DOMAINS,
             "interview_languages": KARAT_INTERVIEW_LANGUAGES,
+            "coding_styles": KARAT_CODING_STYLES,
             "levels": KARAT_LEVELS,
             "templates": [
                 {

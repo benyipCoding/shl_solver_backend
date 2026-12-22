@@ -18,6 +18,8 @@ KaratLevel = Literal["junior", "mid", "senior"]
 KaratTemplateType = Literal["standard_60", "coding_50", "sprint_30"]
 KaratInterviewLanguage = Literal["en", "zh"]
 KaratMode = Literal["practice", "exam"]
+KaratCodingStyle = Literal["greenfield", "debug_modify"]
+KaratCodingStylePreference = Literal["random", "greenfield", "debug_modify"]
 KaratAccent = Literal["us", "uk", "in", "au"]
 KaratSpeechRate = Literal["slow", "normal", "fast"]
 KaratLanguage = Literal["python", "javascript", "typescript", "java", "go", "sql"]
@@ -132,6 +134,27 @@ KARAT_INTERVIEW_LANGUAGES = [
         "key": "zh",
         "label": "全中文模拟（新手流程熟悉 / 调试）",
         "subtitle": "全中文语音问答 + 中文题干，先跑通 60 分钟 Karat 节奏再进阶英文版",
+    },
+]
+
+KARAT_CODING_STYLES = [
+    {
+        "key": "random",
+        "label": "随机抽签（贴近真实盲抽）",
+        "short_label": "随机抽签",
+        "subtitle": "开考时 50/50 随机抽取「从零实现」或「已有代码排错改造」，真实还原 Karat 盲抽考场",
+    },
+    {
+        "key": "greenfield",
+        "label": "从零递进实现（Greenfield）",
+        "short_label": "从零实现",
+        "subtitle": "空白模板起步，从 0 到 1 递进实现 Part 1 → Part 2 → Part 3",
+    },
+    {
+        "key": "debug_modify",
+        "label": "已有代码排错与改造（Debug & Modify）",
+        "short_label": "排错与改造",
+        "subtitle": "编辑器预置含缺陷的遗留业务代码，考察读码理解、跑测排错与增量改造",
     },
 ]
 

@@ -170,13 +170,18 @@ async def _run_hidden_test_audit(
     bp: KaratBlueprint,
     language: str,
     code_by_part: dict[str, str],
+    coding_style: str = "greenfield",
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     for part in bp.coding_parts:
         p_key = str(part.part_number)
         code = (code_by_part.get(p_key) or "").strip()
-        starter = (part.starter_code.get(language) or "").strip()
-        attempted = bool(code) and code != starter
+        active_starter = (
+            (part.debug_starter_code.get(language) or part.starter_code.get(language) or "")
+            if coding_style == "debug_modify"
+            else (part.starter_code.get(language) or "")
+        ).strip()
+        attempted = bool(code) and code != active_starter
 
         entry_fn = part.entry_function.get(language) or next(iter(part.entry_function.values()), "")
         item: dict[str, Any] = {
@@ -285,8 +290,11 @@ async def background_karat_evaluate_task(
             )
 
             # 1. Run objective hidden tests via Piston sandbox
+            coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
             code_map = dict(session.latest_code_by_part or {})
-            hidden_summary = await _run_hidden_test_audit(bp, session.language, code_map)
+            hidden_summary = await _run_hidden_test_audit(
+                bp, session.language, code_map, coding_style=coding_style
+            )
 
             # 2. Prepare rich evidence bundle for Evaluator Agent
             transcript_lines = [
@@ -306,6 +314,7 @@ async def background_karat_evaluate_task(
                     "template_type": session.template_type,
                     "interview_language": interview_lang,
                     "mode": session.mode,
+                    "coding_style": coding_style,
                     "language": session.language,
                     "hint_count": session.hint_count,
                     "unlocked_part": session.unlocked_part,
@@ -321,6 +330,12 @@ async def background_karat_evaluate_task(
                         "prompt_summary": (p.prompt_markdown_en or "")[:900],
                         "reading_traps": p.reading_traps,
                         "expected_complexity": p.expected_complexity,
+                        "debug_bugs_rubric": p.debug_bugs_rubric if coding_style == "debug_modify" else [],
+                        "debug_starter_code": (
+                            (p.debug_starter_code.get(session.language) or "")[:1800]
+                            if coding_style == "debug_modify"
+                            else ""
+                        ),
                         "reference_solution": (
                             p.reference_solution.get(session.language)
                             or next(iter(p.reference_solution.values()), "")
@@ -342,7 +357,7 @@ async def background_karat_evaluate_task(
 
             eval_json, eval_tokens = await karat_llm_adapter.generate_json(
                 model_key=session.evaluator_model_key,
-                system_prompt=get_evaluator_system_prompt(interview_lang),
+                system_prompt=get_evaluator_system_prompt(interview_lang, coding_style),
                 user_prompt=user_prompt,
                 temperature=0.15,
             )
@@ -414,6 +429,11 @@ async def background_karat_evaluate_task(
                         hidden_passed=int(hs.get("hidden_passed", 0)),
                         hidden_total=int(hs.get("hidden_total", len(part.hidden_tests))),
                         prompt_markdown=prompt_md,
+                        debug_starter_code=(
+                            (part.debug_starter_code.get(session.language) or "")
+                            if coding_style == "debug_modify"
+                            else ""
+                        ),
                         candidate_code=code_map.get(p_key, ""),
                         reference_solution=ref_code,
                         expected_complexity=part.expected_complexity,
@@ -547,6 +567,7 @@ async def get_evaluation_report(
     qset = await db.get(KaratQuestionSet, session.question_set_id)
     bp = KaratBlueprint.model_validate(qset.blueprint_json) if qset else None
     interview_lang = getattr(session, "interview_language", "en")
+    coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
     turns = list(
         (
             await db.execute(
@@ -601,6 +622,8 @@ async def get_evaluation_report(
         if not p_dict.get("failed_cases"):
             hs = hidden_summary.get(str(p_num)) or {}
             p_dict["failed_cases"] = [fc.model_dump() for fc in _extract_failed_cases(hs)]
+        if not p_dict.get("debug_starter_code") and coding_style == "debug_modify" and bp_part:
+            p_dict["debug_starter_code"] = bp_part.debug_starter_code.get(session.language) or ""
         enriched_parts.append(PartBreakdownItem(**p_dict))
 
     raw_debrief = getattr(ev, "debrief_json", None)
@@ -676,6 +699,7 @@ async def get_evaluation_report(
         level=session.level,
         interview_language=interview_lang,
         mode=session.mode,
+        coding_style=coding_style,
         language=session.language,
         karat_recommendation=ev.karat_recommendation,
         overall_score=ev.overall_score,

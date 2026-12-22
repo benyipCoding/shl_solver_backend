@@ -18,6 +18,7 @@ from app.services.karat.seed_pack_devops import DEVOPS_EXTRA_SEED_SETS
 from app.services.karat.seed_pack_devops_junior import DEVOPS_JUNIOR_SEED_SETS
 from app.services.karat.seed_pack_frontend import FRONTEND_EXTRA_SEED_SETS
 from app.services.karat.seed_pack_frontend_junior import FRONTEND_JUNIOR_SEED_SETS
+from app.services.karat.seed_debug_variants import SEED_DEBUG_VARIANTS
 from app.services.karat.seed_questions_extended import EXTENDED_SEED_QUESTION_SETS
 from app.services.karat.seed_questions_zh import SEED_TRANSLATIONS_ZH
 
@@ -2905,32 +2906,41 @@ Implement `resolveComputedStyles(root)` returning a map `Record<nodeId, Computed
 
 
 def _merge_zh_overlay(slug: str, blueprint: dict) -> dict:
-    """Merge Chinese title/prompt/glossary/hint overlays into a seed blueprint copy."""
+    """Merge Chinese localization overlays and Debug & Modify overlays into a seed blueprint copy."""
     import copy
 
     merged = copy.deepcopy(blueprint)
     zh = SEED_TRANSLATIONS_ZH.get(slug)
-    if not zh:
-        return merged
+    if zh:
+        merged["title_zh"] = zh.get("title_zh", "")
+        merged["summary_zh"] = zh.get("summary_zh", "")
 
-    merged["title_zh"] = zh.get("title_zh", "")
-    merged["summary_zh"] = zh.get("summary_zh", "")
+        dq_zh = zh.get("discussions") or {}
+        for dq in merged.get("discussion_questions") or []:
+            tr = dq_zh.get(dq.get("id"))
+            if tr:
+                dq["topic_zh"] = tr.get("topic_zh", "")
+                dq["prompt_zh"] = tr.get("prompt_zh", "")
 
-    dq_zh = zh.get("discussions") or {}
-    for dq in merged.get("discussion_questions") or []:
-        tr = dq_zh.get(dq.get("id"))
-        if tr:
-            dq["topic_zh"] = tr.get("topic_zh", "")
-            dq["prompt_zh"] = tr.get("prompt_zh", "")
+        parts_zh = zh.get("parts") or {}
+        for part in merged.get("coding_parts") or []:
+            tr = parts_zh.get(part.get("part_number"))
+            if tr:
+                part["title_zh"] = tr.get("title_zh", "")
+                part["prompt_markdown_zh"] = tr.get("prompt_markdown_zh", "")
+                part["glossary_zh"] = tr.get("glossary_zh", {})
+                part["hint_ladder_zh"] = tr.get("hint_ladder_zh", [])
 
-    parts_zh = zh.get("parts") or {}
-    for part in merged.get("coding_parts") or []:
-        tr = parts_zh.get(part.get("part_number"))
-        if tr:
-            part["title_zh"] = tr.get("title_zh", "")
-            part["prompt_markdown_zh"] = tr.get("prompt_markdown_zh", "")
-            part["glossary_zh"] = tr.get("glossary_zh", {})
-            part["hint_ladder_zh"] = tr.get("hint_ladder_zh", [])
+    debug_parts = SEED_DEBUG_VARIANTS.get(slug) or {}
+    if debug_parts:
+        for part in merged.get("coding_parts") or []:
+            dvar = debug_parts.get(part.get("part_number"))
+            if dvar:
+                part["debug_starter_code"] = dict(dvar.get("debug_starter_code") or {})
+                part["debug_task_note_en"] = str(dvar.get("debug_task_note_en") or "")
+                part["debug_task_note_zh"] = str(dvar.get("debug_task_note_zh") or "")
+                part["debug_bugs_rubric"] = list(dvar.get("debug_bugs_rubric") or [])
+
     return merged
 
 

@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.core.karat_models import (
     KaratAccent,
+    KaratCodingStylePreference,
     KaratDomain,
     KaratInterviewLanguage,
     KaratLanguage,
@@ -54,6 +55,10 @@ class CodingPartBlueprint(BaseModel):
     reading_traps: list[str] = Field(default_factory=list)
     entry_function: dict[str, str] = Field(default_factory=dict)
     starter_code: dict[str, str] = Field(default_factory=dict)
+    debug_starter_code: dict[str, str] = Field(default_factory=dict)
+    debug_task_note_en: str = ""
+    debug_task_note_zh: str = ""
+    debug_bugs_rubric: list[str] = Field(default_factory=list)
     reference_solution: dict[str, str] = Field(default_factory=dict)
     sql_setup_sql: str = ""
     visible_tests: list[CodingTestCaseBlueprint] = Field(default_factory=list)
@@ -87,6 +92,7 @@ class CreateKaratSessionPayload(BaseModel):
     template_type: KaratTemplateType = "standard_60"
     interview_language: KaratInterviewLanguage = "en"
     mode: KaratMode = "practice"
+    coding_style: KaratCodingStylePreference = "random"
     accent: KaratAccent = "us"
     speech_rate: KaratSpeechRate = "normal"
     language: KaratLanguage = "python"
@@ -214,6 +220,7 @@ class PublicCodingPartView(BaseModel):
     prompt_markdown_en: str
     glossary_en: dict[str, str] = Field(default_factory=dict)
     starter_code: dict[str, str] = Field(default_factory=dict)
+    debug_task_note: str = ""
     visible_test_count: int = 0
 
 
@@ -239,6 +246,7 @@ class KaratSessionDetail(BaseModel):
     template_type: str
     interview_language: str = "en"
     mode: str
+    coding_style: str = "greenfield"
     accent: str
     speech_rate: str
     language: str
@@ -298,6 +306,7 @@ class PartBreakdownItem(BaseModel):
     hidden_passed: int = 0
     hidden_total: int = 0
     prompt_markdown: str = ""
+    debug_starter_code: str = ""
     candidate_code: str = ""
     reference_solution: str = ""
     expected_complexity: dict[str, str] = Field(default_factory=dict)
@@ -358,6 +367,7 @@ class KaratEvaluationReport(BaseModel):
     level: str
     interview_language: str = "en"
     mode: str
+    coding_style: str = "greenfield"
     language: str
     karat_recommendation: str
     overall_score: float
@@ -388,6 +398,7 @@ class KaratHistoryItem(BaseModel):
     template_type: str
     interview_language: str = "en"
     mode: str
+    coding_style: str = "greenfield"
     language: str
     phase: str
     hint_count: int

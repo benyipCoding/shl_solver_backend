@@ -99,6 +99,7 @@ class KaratAdminOverviewResponse(BaseModel):
     recommendation_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
     interview_language_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
     mode_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
+    coding_style_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
     programming_language_breakdown: list[KaratBreakdownBucket] = Field(default_factory=list)
     daily_trend: list[KaratDailyPoint] = Field(default_factory=list)
     top_learners: list[KaratTopLearnerItem] = Field(default_factory=list)
@@ -117,6 +118,7 @@ class KaratAdminSessionItem(BaseModel):
     template_type: str
     interview_language: str
     mode: str
+    coding_style: str = "greenfield"
     language: str
     phase: str
     unlocked_part: int

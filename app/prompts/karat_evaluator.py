@@ -110,7 +110,21 @@ SPECIAL INSTRUCTIONS FOR CHINESE ONBOARDING MODE (interview_language == "zh"):
 """
 
 
-def get_evaluator_system_prompt(interview_language: str) -> str:
+EVALUATOR_DEBUG_ADDENDUM = """
+SPECIAL INSTRUCTIONS FOR EXISTING-CODE DEBUGGING & MODIFICATION TRACK (coding_style == "debug_modify"):
+- This interview tested **Code Comprehension, Systematic Debugging, and Incremental Modification** of pre-existing buggy/legacy code (provided as `debug_starter_code` with `debug_bugs_rubric` for each Part).
+- In `executive_summary` and `part_feedback`: explicitly assess how accurately and systematically the candidate read unfamiliar code, isolated the planted root causes (referencing `debug_bugs_rubric`), fixed bugs without breaking working paths, and extended the implementation cleanly.
+- If the candidate left `debug_starter_code` unchanged for a Part (`attempted == False`), treat that Part strictly as unattempted (never give credit for pre-existing starter code passing a partial test!).
+- In `part_feedback.approach_walkthrough`: explicitly explain WHICH bugs were planted in the initial legacy code, WHY they failed, and HOW the optimal fix resolves them cleanly.
+"""
+
+
+def get_evaluator_system_prompt(
+    interview_language: str, coding_style: str = "greenfield"
+) -> str:
+    prompt = EVALUATOR_SYSTEM_PROMPT
     if interview_language == "zh":
-        return EVALUATOR_SYSTEM_PROMPT + "\n" + EVALUATOR_ZH_ADDENDUM
-    return EVALUATOR_SYSTEM_PROMPT
+        prompt += "\n" + EVALUATOR_ZH_ADDENDUM
+    if coding_style == "debug_modify":
+        prompt += "\n" + EVALUATOR_DEBUG_ADDENDUM
+    return prompt

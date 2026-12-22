@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import json
 import logging
+import random
 import re
 import time
 from typing import Any, AsyncGenerator
@@ -209,6 +210,51 @@ def _compute_elapsed_and_remaining(session: KaratSession) -> tuple[int, int]:
     return elapsed, remaining
 
 
+def _blueprint_supports_debug_modify(bp: KaratBlueprint) -> bool:
+    return bool(
+        bp.coding_parts
+        and all(bool(p.debug_starter_code) for p in bp.coding_parts)
+    )
+
+
+def _get_part_starter_map(part: CodingPartBlueprint, coding_style: str) -> dict[str, str]:
+    if coding_style == "debug_modify" and part.debug_starter_code:
+        merged = dict(part.starter_code)
+        merged.update({k: v for k, v in part.debug_starter_code.items() if (v or "").strip()})
+        return merged
+    return dict(part.starter_code)
+
+
+def _build_public_part_view(
+    part: CodingPartBlueprint, *, is_zh: bool, coding_style: str
+) -> PublicCodingPartView:
+    is_debug = coding_style == "debug_modify"
+    debug_note = ""
+    if is_debug:
+        debug_note = (
+            (part.debug_task_note_zh or part.debug_task_note_en)
+            if is_zh
+            else (part.debug_task_note_en or part.debug_task_note_zh)
+        )
+    return PublicCodingPartView(
+        part_number=part.part_number,
+        title=(part.title_zh or part.title) if is_zh else part.title,
+        prompt_markdown_en=(
+            (part.prompt_markdown_zh or part.prompt_markdown_en)
+            if is_zh
+            else part.prompt_markdown_en
+        ),
+        glossary_en=(
+            (part.glossary_zh or part.glossary_en)
+            if is_zh
+            else part.glossary_en
+        ),
+        starter_code=_get_part_starter_map(part, coding_style),
+        debug_task_note=debug_note,
+        visible_test_count=len(part.visible_tests),
+    )
+
+
 class KaratOrchestratorService:
     async def list_question_sets(
         self, db: AsyncSession, domain: str | None = None
@@ -285,10 +331,20 @@ class KaratOrchestratorService:
         if language not in bp.supported_languages and bp.supported_languages:
             language = bp.supported_languages[0]
 
+        has_debug = _blueprint_supports_debug_modify(bp)
+        requested_style = getattr(payload, "coding_style", "random") or "random"
+        if requested_style == "random":
+            resolved_style = random.choice(["greenfield", "debug_modify"]) if has_debug else "greenfield"
+        elif requested_style == "debug_modify":
+            resolved_style = "debug_modify" if has_debug else "greenfield"
+        else:
+            resolved_style = "greenfield"
+
         initial_code_by_part: dict[str, str] = {}
         for part in bp.coding_parts:
-            starter = part.starter_code.get(language) or next(
-                iter(part.starter_code.values()), ""
+            starter_map = _get_part_starter_map(part, resolved_style)
+            starter = starter_map.get(language) or next(
+                iter(starter_map.values()), ""
             )
             initial_code_by_part[str(part.part_number)] = starter
 
@@ -301,6 +357,7 @@ class KaratOrchestratorService:
             template_type=payload.template_type,
             interview_language=payload.interview_language,
             mode=payload.mode,
+            coding_style=resolved_style,
             accent=payload.accent,
             speech_rate=payload.speech_rate,
             language=language,
@@ -398,27 +455,12 @@ class KaratOrchestratorService:
         turns = (await db.execute(turns_stmt)).scalars().all()
 
         is_zh = getattr(session, "interview_language", "en") == "zh"
-        unlocked_views: list[PublicCodingPartView] = []
-        for part in bp.coding_parts:
-            if part.part_number <= session.unlocked_part:
-                unlocked_views.append(
-                    PublicCodingPartView(
-                        part_number=part.part_number,
-                        title=(part.title_zh or part.title) if is_zh else part.title,
-                        prompt_markdown_en=(
-                            (part.prompt_markdown_zh or part.prompt_markdown_en)
-                            if is_zh
-                            else part.prompt_markdown_en
-                        ),
-                        glossary_en=(
-                            (part.glossary_zh or part.glossary_en)
-                            if is_zh
-                            else part.glossary_en
-                        ),
-                        starter_code=part.starter_code,
-                        visible_test_count=len(part.visible_tests),
-                    )
-                )
+        coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
+        unlocked_views: list[PublicCodingPartView] = [
+            _build_public_part_view(part, is_zh=is_zh, coding_style=coding_style)
+            for part in bp.coding_parts
+            if part.part_number <= session.unlocked_part
+        ]
 
         current_dq_prompt: str | None = None
         if (
@@ -439,6 +481,7 @@ class KaratOrchestratorService:
             template_type=session.template_type,
             interview_language=getattr(session, "interview_language", "en"),
             mode=session.mode,
+            coding_style=coding_style,
             accent=session.accent,
             speech_rate=session.speech_rate,
             language=session.language,
@@ -818,6 +861,7 @@ class KaratOrchestratorService:
                     template_type=s.template_type,
                     interview_language=getattr(s, "interview_language", "en"),
                     mode=s.mode,
+                    coding_style=getattr(s, "coding_style", "greenfield") or "greenfield",
                     language=s.language,
                     phase=s.phase,
                     hint_count=s.hint_count,
@@ -1130,6 +1174,7 @@ class KaratOrchestratorService:
             active_code = (session.latest_code_by_part or {}).get(str(session.unlocked_part))
 
         interview_lang = getattr(session, "interview_language", "en")
+        coding_style = getattr(session, "coding_style", "greenfield") or "greenfield"
         is_zh = interview_lang == "zh"
 
         context_block = build_interviewer_context_block(
@@ -1146,6 +1191,7 @@ class KaratOrchestratorService:
             language=session.language,
             last_run_summary=last_run_summary,
             interview_language=interview_lang,
+            coding_style=coding_style,
         )
 
         # Build recent conversation history (last 20 dialogue turns keeps latency & cost tiny)
@@ -1186,7 +1232,7 @@ class KaratOrchestratorService:
         try:
             async for delta, tokens in karat_llm_adapter.stream_chat(
                 model_key=session.interviewer_model_key,
-                system_prompt=get_interviewer_system_prompt(interview_lang),
+                system_prompt=get_interviewer_system_prompt(interview_lang, coding_style),
                 messages=messages,
                 temperature=0.35,
             ):
@@ -1294,22 +1340,7 @@ class KaratOrchestratorService:
 
         # Build updated unlocked coding parts & discussion prompt for instant UI sync
         unlocked_views = [
-            PublicCodingPartView(
-                part_number=p.part_number,
-                title=(p.title_zh or p.title) if is_zh else p.title,
-                prompt_markdown_en=(
-                    (p.prompt_markdown_zh or p.prompt_markdown_en)
-                    if is_zh
-                    else p.prompt_markdown_en
-                ),
-                glossary_en=(
-                    (p.glossary_zh or p.glossary_en)
-                    if is_zh
-                    else p.glossary_en
-                ),
-                starter_code=p.starter_code,
-                visible_test_count=len(p.visible_tests),
-            ).model_dump()
+            _build_public_part_view(p, is_zh=is_zh, coding_style=coding_style).model_dump()
             for p in bp.coding_parts
             if p.part_number <= session.unlocked_part
         ]
