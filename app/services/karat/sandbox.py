@@ -14,6 +14,7 @@ from app.schemas.karat import (
     CodingTestCaseBlueprint,
     TestCaseResultItem,
 )
+from app.services.karat.compiled_harness import go_test_files, grade_results, java_test_files
 
 HARNESS_SENTINEL = "__KARAT_HARNESS_RESULT__:"
 
@@ -147,9 +148,15 @@ class KaratSandboxService:
             )
             ext = "ts" if lang_key == "typescript" else "js"
             files = [{"name": f"runner.{ext}", "content": harness_code}]
+        elif lang_key in ("java", "go"):
+            if not re.fullmatch(r"[a-zA-Z_]\w*", entry_function) or any(
+                tc.mode != "function" for tc in test_cases
+            ):
+                raise ValueError(f"Invalid {lang_key} function test configuration")
+            build_files = java_test_files if lang_key == "java" else go_test_files
+            files = build_files(code, entry_function, test_cases, HARNESS_SENTINEL)
         else:
-            # For compiled languages without per-function JSON harness, run free code
-            return await self.run_free_code(lang_key, code)
+            raise ValueError(f"Unsupported test language: {lang_key}")
 
         t0 = time.perf_counter()
         try:
@@ -164,7 +171,9 @@ class KaratSandboxService:
                 f"Piston test harness execution failed: {exc}"
             ) from exc
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        return self._parse_harness_execution(raw, test_cases, elapsed_ms)
+        return self._parse_harness_execution(
+            raw, test_cases, elapsed_ms, grade_actuals=lang_key in ("java", "go")
+        )
 
     @staticmethod
     def _parse_free_execution(
@@ -201,6 +210,8 @@ class KaratSandboxService:
         raw: dict[str, Any],
         test_cases: list[CodingTestCaseBlueprint],
         elapsed_ms: int,
+        *,
+        grade_actuals: bool = False,
     ) -> CodeExecutionResponse:
         base = KaratSandboxService._parse_free_execution(raw, elapsed_ms)
         stdout = base.stdout
@@ -231,7 +242,9 @@ class KaratSandboxService:
         payload_str = stdout[sentinel_idx + len(HARNESS_SENTINEL) :].strip()
         try:
             parsed = json.loads(payload_str)
-            cases = [TestCaseResultItem(**item) for item in parsed]
+            cases = grade_results(test_cases, parsed) if grade_actuals else [
+                TestCaseResultItem(**item) for item in parsed
+            ]
         except Exception as exc:
             return CodeExecutionResponse(
                 stdout=user_stdout,

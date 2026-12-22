@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from app.core.karat_models import KARAT_DOMAINS
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import (
     KaratCodeSnapshot,
@@ -187,6 +188,31 @@ class KaratParserAndCalibrationTest(unittest.TestCase):
 
 
 class KaratSandboxParsingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_compiled_languages_run_function_tests_instead_of_only_main(self):
+        cases = [
+            CodingTestCaseBlueprint(name="names", args=[["b", "a"]], expected=["a", "b"], unordered=True),
+            CodingTestCaseBlueprint(name="empty", args=[[]], expected=[]),
+            CodingTestCaseBlueprint(name="exception", args=[["bad"]], expected=[]),
+        ]
+        results = [{"actual": ["b", "a"]}, {"actual": ["wrong"]}, {"error": "invalid input"}]
+        raw = {"run": {"stdout": "log\n" + HARNESS_SENTINEL + json.dumps(results), "code": 0}}
+        for language in ("java", "go"):
+            sandbox = KaratSandboxService()
+            with (
+                self.subTest(language=language),
+                patch.object(sandbox, "resolve_runtime", return_value=(language, "1")),
+                patch("app.services.karat.sandbox.piston_execute", return_value=raw) as execute,
+            ):
+                response = await sandbox.run_structured_tests(
+                    language=language, code="// candidate", entry_function="sortNames", test_cases=cases,
+                )
+                files = execute.call_args.kwargs["files"]
+                self.assertIn("sortNames", files[0]["content"])
+                self.assertIn("// candidate", files[-1]["content"])
+                self.assertEqual(response.stdout, "log")
+                self.assertEqual((response.passed_tests, response.total_tests), (1, 3))
+                self.assertEqual(response.cases[2].error, "invalid input")
+
     async def test_run_structured_tests_parses_sentinel_and_preserves_stdout(self):
         sandbox = KaratSandboxService()
         cases = [
@@ -246,6 +272,71 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.session.close()
         self.engine.dispose()
+
+    async def test_every_lobby_language_has_a_playable_seed_set(self):
+        sets = await self.orchestrator.list_question_sets(self.db)
+        for domain in KARAT_DOMAINS:
+            for lang in domain["languages"]:
+                with self.subTest(domain=domain["key"], language=lang):
+                    compatible = [
+                        q for q in sets
+                        if q["domain"] == domain["key"] and lang in q["supported_languages"]
+                    ]
+                    self.assertTrue(compatible)
+                    for q in compatible:
+                        row = await self.db.get(KaratQuestionSet, q["id"])
+                        for part in row.blueprint_json["coding_parts"]:
+                            for key in ("entry_function", "starter_code", "debug_starter_code", "reference_solution"):
+                                self.assertTrue(part[key][lang].strip(), (q["slug"], part["part_number"], key))
+
+    async def test_java_selection_survives_creation_start_and_reload(self):
+        for level, style in (("mid", "greenfield"), ("junior", "debug_modify"), ("senior", "random")):
+            with self.subTest(level=level, style=style):
+                detail = await self.orchestrator.create_session(
+                    self.db, 1, CreateKaratSessionPayload(
+                        domain="backend", level=level, language="java", coding_style=style,
+                        template_type="coding_50", mode="exam",
+                    ),
+                )
+                self.assertEqual(detail.language, "java")
+                self.assertIn("java", detail.supported_languages)
+                qset = await self.db.get(KaratQuestionSet, detail.question_set_id)
+                self.assertEqual(qset.level, level)
+                key = "debug_starter_code" if detail.coding_style == "debug_modify" else "starter_code"
+                for part in qset.blueprint_json["coding_parts"]:
+                    code = detail.latest_code_by_part[str(part["part_number"])]
+                    self.assertEqual(code, part[key]["java"])
+                    self.assertIn("public class Main", code)
+                    self.assertIn(part["entry_function"]["java"], code)
+
+                await self.orchestrator.start_session(self.db, detail.session_uid, 1)
+                self.session.expire_all()
+                loaded = await self.orchestrator.get_session_detail(self.db, detail.session_uid, 1)
+                self.assertEqual(loaded.language, "java")
+                self.assertIn("java", loaded.supported_languages)
+                self.assertEqual(loaded.unlocked_parts[0].starter_code["java"], detail.latest_code_by_part["1"])
+
+    async def test_explicit_set_and_redo_never_replace_selected_language(self):
+        sets = await self.orchestrator.list_question_sets(self.db, "data")
+        sql_set = next(q for q in sets if q["supported_languages"] == ["sql"])
+        with self.assertRaisesRegex(ValueError, "JAVA"):
+            await self.orchestrator.create_session(
+                self.db, 1, CreateKaratSessionPayload(domain="data", language="java"),
+            )
+        with self.assertRaisesRegex(ValueError, "PYTHON"):
+            await self.orchestrator.create_session(
+                self.db, 1,
+                CreateKaratSessionPayload(domain="data", language="python", question_set_id=sql_set["id"]),
+            )
+        first = await self.orchestrator.create_session(
+            self.db, 1, CreateKaratSessionPayload(domain="data", language="sql", question_set_id=sql_set["id"]),
+        )
+        redo = await self.orchestrator.create_session(
+            self.db, 1,
+            CreateKaratSessionPayload(domain="data", language="sql", redo_from_session_uid=first.session_uid),
+        )
+        self.assertEqual(redo.language, "sql")
+        self.assertIn("sql", redo.supported_languages)
 
     async def test_session_lifecycle_sse_turn_evaluation_and_redo(self):
         inserted = await ensure_seed_question_sets(self.db)

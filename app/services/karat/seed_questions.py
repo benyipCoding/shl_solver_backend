@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.karat import KaratQuestionSet
+from app.services.karat.seed_compiled import add_compiled_variants
 from app.services.karat.seed_pack_backend import BACKEND_EXTRA_SEED_SETS
 from app.services.karat.seed_pack_backend_junior import BACKEND_JUNIOR_SEED_SETS
 from app.services.karat.seed_pack_devops import DEVOPS_EXTRA_SEED_SETS
@@ -2951,6 +2952,7 @@ def _merge_zh_overlay(slug: str, blueprint: dict) -> dict:
                 part["debug_task_note_zh"] = str(dvar.get("debug_task_note_zh") or "")
                 part["debug_bugs_rubric"] = list(dvar.get("debug_bugs_rubric") or [])
 
+    add_compiled_variants(slug, merged)
     return merged
 
 

@@ -217,11 +217,19 @@ def _compute_elapsed_and_remaining(session: KaratSession) -> tuple[int, int]:
     return elapsed, remaining
 
 
-def _blueprint_supports_debug_modify(bp: KaratBlueprint) -> bool:
-    return bool(
-        bp.coding_parts
-        and all(bool(p.debug_starter_code) for p in bp.coding_parts)
-    )
+def _available_languages(qset: KaratQuestionSet) -> list[str]:
+    """Every randomly drawn part needs a matching starter and callable entry point."""
+    blueprint = qset.blueprint_json or {}
+    parts = blueprint.get("coding_parts") or []
+    return [
+        lang
+        for lang in blueprint.get("supported_languages") or []
+        if parts and all(
+            ((part.get("starter_code") or {}).get(lang) or "").strip()
+            and (lang == "sql" or ((part.get("entry_function") or {}).get(lang) or "").strip())
+            for part in parts
+        )
+    ]
 
 
 def _get_part_starter_map(part: CodingPartBlueprint, coding_style: str) -> dict[str, str]:
@@ -333,7 +341,7 @@ class KaratOrchestratorService:
                 "is_seeded": r.is_seeded,
                 "summary_en": (r.blueprint_json or {}).get("summary_en", ""),
                 "summary_zh": (r.blueprint_json or {}).get("summary_zh", ""),
-                "supported_languages": (r.blueprint_json or {}).get("supported_languages", []),
+                "supported_languages": _available_languages(r),
             }
             for r in rows
         ]
@@ -378,12 +386,9 @@ class KaratOrchestratorService:
             excluded_ids=excluded_qset_ids,
         )
         if not question_set:
-            raise ValueError(f"No verified question sets found for domain '{payload.domain}'")
+            raise ValueError(f"当前方向暂无支持 {payload.language.upper()} 的已验证套题，请更换方向或编程语言。")
 
-        bp_raw = KaratBlueprint.model_validate(question_set.blueprint_json)
         language = payload.language
-        if language not in bp_raw.supported_languages and bp_raw.supported_languages:
-            language = bp_raw.supported_languages[0]
 
         # Load verified same-domain question sets & user's prior non-deleted sessions
         # for cross-randomized coding part × coding style × discussion pool selection.
@@ -452,10 +457,7 @@ class KaratOrchestratorService:
         initial_code_by_part: dict[str, str] = {}
         for part in resolved_bp.coding_parts:
             starter_map = _get_part_starter_map(part, resolved_style)
-            starter = starter_map.get(language) or next(
-                iter(starter_map.values()), ""
-            )
-            initial_code_by_part[str(part.part_number)] = starter
+            initial_code_by_part[str(part.part_number)] = starter_map[language]
         session.latest_code_by_part = initial_code_by_part
 
         db.add(session)
@@ -476,8 +478,11 @@ class KaratOrchestratorService:
     ) -> KaratQuestionSet | None:
         if requested_id is not None:
             qset = await db.get(KaratQuestionSet, requested_id)
-            if qset and qset.verification_status == "verified":
-                return qset
+            if not qset or qset.verification_status != "verified" or qset.domain != domain:
+                raise ValueError("所选套题不可用，请重新选择。")
+            if language not in _available_languages(qset):
+                raise ValueError(f"所选套题不支持 {language.upper()}，请更换套题或使用自动匹配。")
+            return qset
 
         # Find user's recently used (non-deleted) question sets in this domain so fresh problems are prioritized
         recent_stmt = select(KaratSession.question_set_id).where(
@@ -494,18 +499,19 @@ class KaratOrchestratorService:
             KaratQuestionSet.domain == domain,
             KaratQuestionSet.verification_status == "verified",
         )
-        candidates = list((await db.execute(q_stmt)).scalars().all())
+        candidates = [
+            q for q in (await db.execute(q_stmt)).scalars().all()
+            if language in _available_languages(q)
+        ]
         if not candidates:
             return None
 
-        # Priority: not excluded -> supports chosen language -> fewest prior plays -> exact level
-        def score(q: KaratQuestionSet) -> tuple[int, int, int, int, int]:
+        # Prefer fresh problems among compatible sets, even on a redo.
+        def score(q: KaratQuestionSet) -> tuple[int, int, int, int]:
             is_excluded = 1 if q.id in excluded_ids else 0
-            supported = (q.blueprint_json or {}).get("supported_languages") or []
-            lang_mismatch = 0 if (not supported or language in supported) else 1
             play_count = seen_counts.get(q.id, 0)
             level_mismatch = 0 if q.level == level else 1
-            return (is_excluded, lang_mismatch, play_count, level_mismatch, q.id)
+            return (is_excluded, play_count, level_mismatch, q.id)
 
         candidates.sort(key=score)
         return candidates[0]
@@ -584,7 +590,7 @@ class KaratOrchestratorService:
             accent=session.accent,
             speech_rate=session.speech_rate,
             language=session.language,
-            supported_languages=bp.supported_languages,
+            supported_languages=_available_languages(qset),
             interviewer_model_key=session.interviewer_model_key,
             evaluator_model_key=session.evaluator_model_key,
             phase=session.phase,
