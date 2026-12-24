@@ -1154,9 +1154,14 @@ class KaratAdminAnalyticsService:
     async def update_question_set_status(
         self, db: AsyncSession, question_set_id: int, verification_status: str
     ) -> KaratAdminQuestionSetItem:
-        qset = await db.get(KaratQuestionSet, question_set_id)
+        qset = (await db.execute(
+            select(KaratQuestionSet).where(KaratQuestionSet.id == question_set_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )).scalar_one_or_none()
         if not qset:
             raise LookupError("Question set not found")
+        if qset.verification_status == "superseded":
+            raise ValueError("已归档版本仅供历史场次使用，请管理修复后的新版本。")
         qset.verification_status = verification_status
         await db.commit()
         all_items = await self.list_question_sets(db)

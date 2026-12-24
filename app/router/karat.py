@@ -661,13 +661,15 @@ async def generate_question_set(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    # Pre-check sandbox before spending LLM tokens on question generation
-    health = await karat_sandbox_service.check_health()
-    if not health.get("ok") or not health.get("installed_runtimes"):
-        return APIResponse(
-            code=503,
-            message="代码执行沙箱未在线或尚未安装运行时，请先启动 docker-compose.karat.yml 中的沙箱容器。",
-        )
+    # Check the exact runtime(s) before starting generation. SQL runs via Python/SQLite.
+    for language in payload.generation_languages:
+        try:
+            await karat_sandbox_service.resolve_runtime(language)
+        except SandboxUnavailableError:
+            return APIResponse(
+                code=503,
+                message=f"{language.upper()} 代码沙箱暂不可用，请稍后重试或更换编程语言。",
+            )
 
     user_id = request.state.user.id
     client_ip = getattr(request.state, "real_ip", request.client.host if request.client else "127.0.0.1")

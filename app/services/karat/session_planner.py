@@ -56,7 +56,7 @@ _PAIR_PART_WEIGHTS: dict[str, dict[tuple[int, int], float]] = {
 }
 
 
-def _norm_topic(text: str) -> str:
+def normalize_topic(text: str) -> str:
     return re.sub(r"[\s\W_]+", "", (text or "").lower())
 
 
@@ -70,11 +70,13 @@ def _clean_part_title(title: str, *, new_num: int, total_parts: int, is_zh: bool
 
 
 def _blueprint_has_debug_for_parts(
-    bp: KaratBlueprint, part_numbers: tuple[int, ...]
+    bp: KaratBlueprint, part_numbers: tuple[int, ...], language: str | None
 ) -> bool:
     by_num = {p.part_number: p for p in bp.coding_parts}
     return bool(part_numbers) and all(
-        bool(by_num.get(n) and by_num[n].debug_starter_code) for n in part_numbers
+        by_num[n].debug_starter_code.get(lang, "").strip()
+        for n in part_numbers
+        for lang in ([language] if language else bp.supported_languages)
     )
 
 
@@ -98,6 +100,7 @@ def _choose_coding_combo(
     level: str,
     template_type: str,
     requested_coding_style: str,
+    language: str | None,
     rng: random.Random,
 ) -> tuple[tuple[int, ...], str]:
     """Select (selected_part_numbers, resolved_coding_style) prioritizing unseen combos."""
@@ -128,15 +131,18 @@ def _choose_coding_combo(
     # Build allowed (part_combo, coding_style) candidate list
     weighted_candidates: list[tuple[tuple[tuple[int, ...], str], float]] = []
     for combo, weight in part_combos:
-        supports_debug = _blueprint_has_debug_for_parts(bp, combo)
+        supports_debug = _blueprint_has_debug_for_parts(bp, combo, language)
         if requested_coding_style == "random":
             styles = ["greenfield", "debug_modify"] if supports_debug else ["greenfield"]
         elif requested_coding_style == "debug_modify":
-            styles = ["debug_modify"] if supports_debug else ["greenfield"]
+            styles = ["debug_modify"] if supports_debug else []
         else:
             styles = ["greenfield"]
         for style in styles:
             weighted_candidates.append(((combo, style), weight))
+
+    if not weighted_candidates:
+        raise ValueError("所选套题缺少可用的排错版本，请更换套题。")
 
     # Count how many times this user has already played each (combo, style) on this question set
     seen_counts: dict[tuple[tuple[int, ...], str], int] = {}
@@ -187,7 +193,7 @@ def _choose_discussion_questions(
                 sk = (str(src.get("slug") or ""), str(src.get("dq_id") or ""))
                 if sk[0] and sk[1]:
                     seen_source_counts[sk] = seen_source_counts.get(sk, 0) + 1
-                nt = _norm_topic(str(src.get("topic") or ""))
+                nt = normalize_topic(str(src.get("topic") or ""))
                 if nt:
                     seen_topic_counts[nt] = seen_topic_counts.get(nt, 0) + 1
         else:
@@ -200,7 +206,7 @@ def _choose_discussion_questions(
                     sk = (old_q.slug, str(dq.get("id") or ""))
                     if sk[1]:
                         seen_source_counts[sk] = seen_source_counts.get(sk, 0) + 1
-                    nt = _norm_topic(str(dq.get("topic") or ""))
+                    nt = normalize_topic(str(dq.get("topic") or ""))
                     if nt:
                         seen_topic_counts[nt] = seen_topic_counts.get(nt, 0) + 1
 
@@ -213,7 +219,7 @@ def _choose_discussion_questions(
                 continue
             dq_obj = DiscussionQuestionBlueprint.model_validate(raw_dq)
             sk = (qs.slug, dq_obj.id)
-            nt = _norm_topic(dq_obj.topic)
+            nt = normalize_topic(dq_obj.topic)
             out.append(
                 {
                     "slug": qs.slug,
@@ -320,6 +326,7 @@ def build_session_plan(
     level: str,
     template_type: str,
     requested_coding_style: str,
+    language: str | None = None,
     rng: random.Random | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build an immutable per-session cross-randomized blueprint plan."""
@@ -334,6 +341,7 @@ def build_session_plan(
         level=level,
         template_type=template_type,
         requested_coding_style=requested_coding_style,
+        language=language,
         rng=r,
     )
     chosen_dqs, dq_sources = _choose_discussion_questions(

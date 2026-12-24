@@ -253,3 +253,42 @@ class KaratAdminQuestionSetItem(BaseModel):
 
 class KaratAdminQuestionSetUpdateRequest(BaseModel):
     verification_status: Literal["verified", "disabled"]
+
+
+class KaratMaintenanceRequest(BaseModel):
+    action: Literal["scan", "repair"]
+    source_task_id: str | None = Field(None, max_length=36)
+    question_set_ids: list[int] = Field(default_factory=list)
+    model_key: str | None = Field(None, max_length=100)
+
+
+class KaratMaintenanceItem(BaseModel):
+    id: int
+    title: str
+    domain: str
+    level: str
+    disabled: bool
+    state: Literal["pending", "checking", "healthy", "needs_repair", "blocked",
+                   "repairing", "repaired", "failed", "skipped"]
+    languages: list[str] = Field(default_factory=list)
+    questions: int = 0
+    parts: int = 0
+    issues: list[str] = Field(default_factory=list)
+    new_id: int | None = None
+
+
+class KaratMaintenanceTask(BaseModel):
+    task_id: str
+    action: Literal["scan", "repair"]
+    status: str
+    created_at: datetime
+    model_key: str | None = None
+    items: list[KaratMaintenanceItem]
+    selected_ids: list[int]
+    error: str | None = None
+
+
+class KaratMaintenanceResponse(BaseModel):
+    models: list[dict[str, str]]
+    default_model: str
+    task: KaratMaintenanceTask | None = None

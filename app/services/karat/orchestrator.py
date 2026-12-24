@@ -217,7 +217,7 @@ def _compute_elapsed_and_remaining(session: KaratSession) -> tuple[int, int]:
     return elapsed, remaining
 
 
-def _available_languages(qset: KaratQuestionSet) -> list[str]:
+def _available_languages(qset: KaratQuestionSet, *, require_debug: bool = False) -> list[str]:
     """Every randomly drawn part needs a matching starter and callable entry point."""
     blueprint = qset.blueprint_json or {}
     parts = blueprint.get("coding_parts") or []
@@ -226,6 +226,7 @@ def _available_languages(qset: KaratQuestionSet) -> list[str]:
         for lang in blueprint.get("supported_languages") or []
         if parts and all(
             ((part.get("starter_code") or {}).get(lang) or "").strip()
+            and (not require_debug or ((part.get("debug_starter_code") or {}).get(lang) or "").strip())
             and (lang == "sql" or ((part.get("entry_function") or {}).get(lang) or "").strip())
             for part in parts
         )
@@ -376,6 +377,7 @@ class KaratOrchestratorService:
             if parent_session:
                 excluded_qset_ids.add(parent_session.question_set_id)
 
+        requested_style = payload.coding_style
         question_set = await self._pick_question_set(
             db=db,
             user_id=user_id,
@@ -384,6 +386,7 @@ class KaratOrchestratorService:
             language=payload.language,
             requested_id=payload.question_set_id,
             excluded_ids=excluded_qset_ids,
+            require_debug=requested_style == "debug_modify",
         )
         if not question_set:
             raise ValueError(f"当前方向暂无支持 {payload.language.upper()} 的已验证套题，请更换方向或编程语言。")
@@ -421,7 +424,6 @@ class KaratOrchestratorService:
             .all()
         )
 
-        requested_style = getattr(payload, "coding_style", "random") or "random"
         resolved_style, session_plan = build_session_plan(
             question_set=question_set,
             domain_question_sets=domain_qsets,
@@ -429,6 +431,7 @@ class KaratOrchestratorService:
             level=payload.level,
             template_type=payload.template_type,
             requested_coding_style=requested_style,
+            language=language,
         )
 
         session = KaratSession(
@@ -475,6 +478,7 @@ class KaratOrchestratorService:
         language: str,
         requested_id: int | None,
         excluded_ids: set[int],
+        require_debug: bool = False,
     ) -> KaratQuestionSet | None:
         if requested_id is not None:
             qset = await db.get(KaratQuestionSet, requested_id)
@@ -482,6 +486,8 @@ class KaratOrchestratorService:
                 raise ValueError("所选套题不可用，请重新选择。")
             if language not in _available_languages(qset):
                 raise ValueError(f"所选套题不支持 {language.upper()}，请更换套题或使用自动匹配。")
+            if require_debug and language not in _available_languages(qset, require_debug=True):
+                raise ValueError(f"所选套题缺少完整的 {language.upper()} 排错版本，请更换套题或使用自动匹配。")
             return qset
 
         # Find user's recently used (non-deleted) question sets in this domain so fresh problems are prioritized
@@ -501,7 +507,7 @@ class KaratOrchestratorService:
         )
         candidates = [
             q for q in (await db.execute(q_stmt)).scalars().all()
-            if language in _available_languages(q)
+            if language in _available_languages(q, require_debug=require_debug)
         ]
         if not candidates:
             return None

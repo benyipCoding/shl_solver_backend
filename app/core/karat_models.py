@@ -164,6 +164,8 @@ KARAT_DOMAINS = [
     },
 ]
 
+KARAT_LANGUAGES_BY_DOMAIN = {track["key"]: track["languages"] for track in KARAT_DOMAINS}
+
 KARAT_LEVELS = [
     {"key": "junior", "label": "Junior (0-2 年)"},
     {"key": "mid", "label": "Mid-Level (2-5 年)"},

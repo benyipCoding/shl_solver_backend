@@ -42,13 +42,13 @@ class KaratSandboxService:
         self._runtime_cache = {}
         self._cache_expires_at = 0.0
 
-    async def resolve_runtime(self, language: str) -> tuple[str, str]:
+    async def resolve_runtime(self, language: str, *, refresh: bool = False) -> tuple[str, str]:
         lang_key = language.lower().strip()
         if lang_key not in LANGUAGE_MAP:
             raise ValueError(f"Unsupported language: {language}")
 
         now = time.monotonic()
-        if now < self._cache_expires_at and lang_key in self._runtime_cache:
+        if not refresh and now < self._cache_expires_at and lang_key in self._runtime_cache:
             return self._runtime_cache[lang_key]
 
         try:
@@ -216,8 +216,8 @@ class KaratSandboxService:
         base = KaratSandboxService._parse_free_execution(raw, elapsed_ms)
         stdout = base.stdout
         sentinel_idx = stdout.rfind(HARNESS_SENTINEL)
-        if sentinel_idx == -1:
-            # Compilation error or top-level runtime crash before harness printed results
+        if sentinel_idx == -1 or base.exit_code != 0 or (raw.get("run") or {}).get("signal") or base.timed_out:
+            # Late process failures invalidate even apparently complete test output.
             error_detail = (base.stderr or base.stdout or "Execution crashed before tests finished").strip()
             failed_cases = [
                 TestCaseResultItem(

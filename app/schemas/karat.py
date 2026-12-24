@@ -1,9 +1,10 @@
 """Pydantic v2 schemas for Karat Mock Interview APIs, blueprints, and evaluation reports."""
 from datetime import datetime
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.core.karat_models import (
+    KARAT_LANGUAGES_BY_DOMAIN,
     KaratAccent,
     KaratCodingStylePreference,
     KaratDomain,
@@ -190,8 +191,23 @@ class KaratIntegritySummary(BaseModel):
 class GenerateQuestionSetPayload(BaseModel):
     domain: KaratDomain = "backend"
     level: KaratLevel = "mid"
+    language: Optional[KaratLanguage] = None
     focus_topic: Optional[str] = None
     model_key: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_domain_language(self) -> "GenerateQuestionSetPayload":
+        if self.language and self.language not in KARAT_LANGUAGES_BY_DOMAIN[self.domain]:
+            raise ValueError(f"所选岗位方向不支持 {self.language.upper()}，请更换编程语言。")
+        return self
+
+    @property
+    def generation_languages(self) -> list[str]:
+        if self.language:
+            return [self.language]
+        # Older clients requested Python and/or JavaScript according to the track.
+        allowed = KARAT_LANGUAGES_BY_DOMAIN[self.domain]
+        return [lang for lang in allowed if lang in ("python", "javascript")]
 
 
 class TestCaseResultItem(BaseModel):

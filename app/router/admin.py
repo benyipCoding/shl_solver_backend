@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.db import get_db
@@ -33,12 +33,17 @@ from app.schemas.karat_admin import (
     KaratAdminOverviewResponse,
     KaratAdminQuestionSetItem,
     KaratAdminQuestionSetUpdateRequest,
+    KaratMaintenanceRequest,
+    KaratMaintenanceResponse,
     KaratAdminSessionDetailResponse,
     KaratAdminSessionListResponse,
 )
 from app.schemas.response import APIResponse
 from app.services.admin import admin_service
 from app.services.karat.admin_analytics import karat_admin_analytics_service
+from app.services.karat.question_maintenance import (
+    background_maintenance, maintenance_status, start_maintenance,
+)
 from app.services.karat.evaluator import (
     enable_session_share,
     get_evaluation_report,
@@ -491,6 +496,34 @@ async def list_admin_karat_question_sets(
     return APIResponse(data=data)
 
 
+@router.get(
+    "/karat/question-sets/maintenance",
+    response_model=APIResponse[KaratMaintenanceResponse],
+    summary="查看 AI 题库检查或修复进度及可用模型",
+)
+async def get_karat_maintenance(db: AsyncSession = Depends(get_db)):
+    return APIResponse(data=await maintenance_status(db))
+
+
+@router.post(
+    "/karat/question-sets/maintenance",
+    response_model=APIResponse[KaratMaintenanceResponse],
+    summary="检查 AI 题库或修复选中的问题题组",
+)
+async def run_karat_maintenance(
+    payload: KaratMaintenanceRequest, request: Request, background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db), user: User = Depends(verify_superuser),
+):
+    try:
+        data = await start_maintenance(db, user.id, payload)
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=409, message=str(exc))
+    ip = getattr(request.state, "real_ip", request.client.host if request.client else "127.0.0.1")
+    background_tasks.add_task(background_maintenance, data.task.task_id, ip, request.url.path)
+    return APIResponse(data=data)
+
+
 @router.patch(
     "/karat/question-sets/{question_set_id}",
     response_model=APIResponse[KaratAdminQuestionSetItem],
@@ -510,6 +543,8 @@ async def update_admin_karat_question_set(
         return APIResponse(message="题组状态已更新", data=data)
     except LookupError as exc:
         return APIResponse(code=404, message=str(exc))
+    except ValueError as exc:
+        return APIResponse(code=409, message=str(exc))
 
 
 @router.get(
