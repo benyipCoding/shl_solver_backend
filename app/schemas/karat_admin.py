@@ -1,7 +1,7 @@
 """Pydantic schemas for Superadmin CMS Karat Mock Interview Analytics & Session Inspector."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
@@ -228,6 +228,31 @@ class KaratAdminSessionDetailResponse(BaseModel):
     code_snapshots: list[KaratAdminCodeSnapshot] = Field(default_factory=list)
     integrity_events: list[KaratAdminIntegrityEvent] = Field(default_factory=list)
     suspicious_chains: list[str] = Field(default_factory=list)
+
+
+class KaratAdminResetItem(BaseModel):
+    id: int
+    user_id: int
+    username: str
+    email: str
+    quota_date: date
+    sessions_today: int
+    status: Literal["pending", "approved", "rejected", "expired"]
+    created_at: datetime
+    reviewed_at: datetime | None
+    reviewer_username: str | None
+
+
+class KaratAdminResetList(BaseModel):
+    items: list[KaratAdminResetItem]
+    pending_count: int
+    total: int
+    page: int
+    page_size: int
+
+
+class KaratAdminResetDecision(BaseModel):
+    decision: Literal["approved", "rejected"]
 
 
 class KaratAdminQuestionSetItem(BaseModel):

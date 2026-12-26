@@ -15,6 +15,7 @@ from app.models.karat import (
     KaratCodeSnapshot,
     KaratEvaluation,
     KaratQuestionSet,
+    KaratQuotaResetRequest,
     KaratSession,
     KaratTranscriptTurn,
 )

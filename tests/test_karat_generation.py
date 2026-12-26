@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.karat_models import KARAT_DOMAINS
 from app.models.ai_task import AITask, TaskStatus
-from app.models.karat import KaratQuestionSet, KaratSession, KaratTranscriptTurn
+from app.models.karat import KaratQuestionSet, KaratQuotaResetRequest, KaratSession, KaratTranscriptTurn
 from app.prompts.karat_generator import build_generator_system_prompt
 from app.router.karat import generate_question_set
 from app.schemas.karat import CreateKaratSessionPayload, GenerateQuestionSetPayload, KaratBlueprint
@@ -136,7 +136,7 @@ class GenerationPublicationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
-        for table in (AITask, KaratQuestionSet, KaratSession, KaratTranscriptTurn):
+        for table in (AITask, KaratQuestionSet, KaratQuotaResetRequest, KaratSession, KaratTranscriptTurn):
             table.__table__.create(engine)
         self.session = Session(engine, expire_on_commit=False)
         self.addCleanup(self.session.close)

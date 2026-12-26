@@ -33,6 +33,8 @@ from app.schemas.karat_admin import (
     KaratAdminOverviewResponse,
     KaratAdminQuestionSetItem,
     KaratAdminQuestionSetUpdateRequest,
+    KaratAdminResetDecision,
+    KaratAdminResetList,
     KaratMaintenanceRequest,
     KaratMaintenanceResponse,
     KaratAdminSessionDetailResponse,
@@ -41,6 +43,7 @@ from app.schemas.karat_admin import (
 from app.schemas.response import APIResponse
 from app.services.admin import admin_service
 from app.services.karat.admin_analytics import karat_admin_analytics_service
+from app.services.karat.session_quota import list_quota_resets, review_quota_reset
 from app.services.karat.question_maintenance import (
     background_maintenance, maintenance_status, start_maintenance,
 )
@@ -482,6 +485,38 @@ async def get_admin_karat_session_detail(
         return APIResponse(data=data)
     except LookupError as exc:
         return APIResponse(code=404, message=str(exc))
+
+
+@router.get(
+    "/karat/quota-reset-requests", response_model=APIResponse[KaratAdminResetList],
+    summary="查看 Karat 当日开考额度重置申请与审批记录",
+)
+async def list_karat_quota_resets(
+    status: Literal["pending", "approved", "rejected", "expired", "all"] = "pending",
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+):
+    return APIResponse(data=await list_quota_resets(db, status, page, page_size))
+
+
+@router.patch(
+    "/karat/quota-reset-requests/{request_id}", response_model=APIResponse,
+    summary="同意或拒绝 Karat 当日开考额度重置申请",
+)
+async def review_karat_quota_reset(
+    request_id: int, payload: KaratAdminResetDecision,
+    db: AsyncSession = Depends(get_db), user: User = Depends(verify_superuser),
+):
+    try:
+        await review_quota_reset(db, request_id, user.id, payload.decision)
+        return APIResponse(data={"id": request_id, "status": payload.decision})
+    except LookupError as exc:
+        await db.rollback()
+        return APIResponse(code=404, message=str(exc))
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=409, message=str(exc))
 
 
 @router.get(

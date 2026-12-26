@@ -3,14 +3,18 @@ import enum
 import uuid
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     String,
     Text,
+    text,
 )
 from app.models.base import Base
 from app.models.mixins import TimestampMixin
@@ -93,6 +97,32 @@ class KaratSession(Base, TimestampMixin):
     session_plan_json = Column(JSON, nullable=True)
     share_token = Column(String(64), unique=True, index=True, nullable=True)
     shared_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class KaratQuotaResetRequest(Base, TimestampMixin):
+    __tablename__ = "karat_quota_reset_requests"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'approved', 'rejected')", name="ck_karat_reset_status"),
+        CheckConstraint(
+            "(status = 'approved') = (approved_after_id IS NOT NULL)", name="ck_karat_reset_boundary",
+        ),
+        Index("ix_karat_reset_user_day", "user_id", "quota_date", "id"),
+        Index("ix_karat_reset_queue", "status", "quota_date", "id"),
+        Index(
+            "uq_karat_reset_pending", "user_id", "quota_date", unique=True,
+            postgresql_where=text("status = 'pending'"), sqlite_where=text("status = 'pending'"),
+        ),
+    )
+
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    quota_date = Column(Date, nullable=False)
+    sessions_today = Column(Integer, nullable=False)
+    status = Column(String(12), nullable=False, default="pending", server_default="pending")
+    reviewed_by = Column(Integer, ForeignKey("user.id", ondelete="SET NULL"))
+    reviewed_at = Column(DateTime(timezone=True))
+    # Last existing session at approval. Never edit or remove the user's exam history.
+    approved_after_id = Column(Integer)
+    read_at = Column(DateTime(timezone=True))
 
 
 class KaratTranscriptTurn(Base, TimestampMixin):

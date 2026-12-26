@@ -74,7 +74,12 @@ from app.services.karat.evaluator import (
 from app.services.karat.orchestrator import karat_orchestrator_service
 from app.services.karat.question_generator import background_karat_generate_question_task
 from app.services.karat.sandbox import SandboxUnavailableError, karat_sandbox_service
-from app.services.karat.session_quota import DailySessionLimitReached, get_daily_session_quota
+from app.services.karat.session_quota import (
+    DailySessionLimitReached,
+    acknowledge_quota_review,
+    get_daily_session_quota,
+    request_quota_reset,
+)
 from app.services.karat.tts import karat_tts_service
 from app.services.llms import llms_service
 from app.utils.helpers import ai_rate_limit_key
@@ -191,6 +196,24 @@ async def get_karat_options(request: Request, db: AsyncSession = Depends(get_db)
 async def get_karat_session_quota(request: Request, db: AsyncSession = Depends(get_db)):
     """Read the signed-in user's remaining creations without loading the exam catalog."""
     return APIResponse(data=await get_daily_session_quota(db, request.state.user.id))
+
+
+@router.post("/session-quota/reset-requests", response_model=APIResponse[KaratDailySessionQuota])
+async def apply_for_karat_quota_reset(request: Request, db: AsyncSession = Depends(get_db)):
+    try:
+        return APIResponse(data=await request_quota_reset(db, request.state.user.id))
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=409, message=str(exc))
+
+
+@router.post("/session-quota/reset-requests/{request_id}/read", response_model=APIResponse)
+async def read_karat_quota_review(request_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    try:
+        await acknowledge_quota_review(db, request.state.user.id, request_id)
+        return APIResponse(data={"id": request_id})
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
 
 
 @router.get("/sandbox/health", response_model=APIResponse)

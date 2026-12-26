@@ -18,6 +18,7 @@ from app.models.karat import (
     KaratEvaluation,
     KaratPhase,
     KaratQuestionSet,
+    KaratQuotaResetRequest,
     KaratSession,
     KaratTranscriptTurn,
 )
@@ -51,7 +52,13 @@ from app.services.karat.seed_questions import (
     ensure_seed_question_sets,
     get_all_seed_question_sets,
 )
-from app.services.karat.session_quota import get_daily_session_quota
+from app.services.karat.session_quota import (
+    acknowledge_quota_review,
+    get_daily_session_quota,
+    list_quota_resets,
+    request_quota_reset,
+    review_quota_reset,
+)
 from app.services.karat.stt import sanitize_stt_transcript
 
 
@@ -303,6 +310,7 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
             User.__table__,
             AITask.__table__,
             KaratQuestionSet.__table__,
+            KaratQuotaResetRequest.__table__,
             KaratSession.__table__,
             KaratTranscriptTurn.__table__,
             KaratCodeSnapshot.__table__,
@@ -363,6 +371,84 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await create_karat_session(request, practice, self.db)).code, 200)
         self.assertEqual((await get_karat_session_quota(request, self.db)).data.remaining, 4)
         self.assertEqual((await get_daily_session_quota(self.db, 1, now=now)).used, 5)
+
+    async def test_reset_requires_exhaustion_and_preserves_history_across_multiple_approvals(self):
+        now = datetime(2026, 12, 31, 15, 59, 59, tzinfo=timezone.utc)
+        self.enterContext(patch("app.services.karat.session_quota._now_utc", return_value=now))
+        self.session.add(User(id=2, username="reviewer", email="admin@example.com", password="x", is_superuser=True))
+        await ensure_seed_question_sets(self.db)
+        self.enterContext(patch("app.services.karat.orchestrator.ensure_seed_question_sets"))
+        with self.assertRaisesRegex(ValueError, "还有开考机会"):
+            await request_quota_reset(self.db, 1)
+        await self.db.rollback()
+
+        for total in (5, 10):
+            for _ in range(5):
+                detail = await self.orchestrator.create_session(self.db, 1, CreateKaratSessionPayload())
+            applied = await request_quota_reset(self.db, 1)
+            self.assertEqual(applied.remaining, 0)
+            self.assertEqual(applied.latest_request.status, "pending")
+            request_id = applied.latest_request.id
+            again = await request_quota_reset(self.db, 1)
+            self.assertEqual(again.latest_request.id, request_id)
+            queue = await list_quota_resets(self.db, "pending", 1, 20)
+            self.assertEqual((queue.pending_count, queue.total), (1, 1))
+            self.assertEqual(queue.items[0].sessions_today, total)
+            await review_quota_reset(self.db, request_id, 2, "approved")
+            reset = await get_daily_session_quota(self.db, 1)
+            self.assertEqual((reset.used, reset.remaining), (0, 5))
+            self.assertEqual(reset.latest_request.status, "approved")
+            self.assertEqual(reset.notification.id, request_id)
+            await acknowledge_quota_review(self.db, 1, request_id)
+            self.assertEqual(self.session.query(KaratSession).count(), total)
+            await self.orchestrator.get_session_detail(self.db, detail.session_uid, 1)
+            with self.assertRaisesRegex(ValueError, "已处理"):
+                await review_quota_reset(self.db, request_id, 2, "rejected")
+            await self.db.rollback()
+        history = await list_quota_resets(self.db, "approved", 2, 1)
+        self.assertEqual((history.pending_count, history.total, len(history.items)), (0, 2, 1))
+        self.assertEqual(history.items[0].reviewer_username, "reviewer")
+        self.assertEqual((await get_daily_session_quota(self.db, 2)).used, 0)
+
+    async def test_rejection_unread_until_owner_acknowledges_and_pending_expires(self):
+        clock = self.enterContext(patch(
+            "app.services.karat.session_quota._now_utc",
+            return_value=datetime(2026, 12, 31, 15, 59, 59, tzinfo=timezone.utc),
+        ))
+        self.session.add(User(id=2, username="reviewer", email="admin@example.com", password="x", is_superuser=True))
+        await ensure_seed_question_sets(self.db)
+        self.enterContext(patch("app.services.karat.orchestrator.ensure_seed_question_sets"))
+        for _ in range(5):
+            await self.orchestrator.create_session(self.db, 1, CreateKaratSessionPayload())
+        first = (await request_quota_reset(self.db, 1)).latest_request
+        with self.assertRaises(LookupError):
+            await acknowledge_quota_review(self.db, 1, first.id)
+        await review_quota_reset(self.db, first.id, 2, "rejected")
+        rejected = await get_daily_session_quota(self.db, 1)
+        self.assertEqual(rejected.remaining, 0)
+        self.assertEqual(rejected.notification.status, "rejected")
+        self.assertIsNone((await get_daily_session_quota(self.db, 2)).notification)
+        with self.assertRaises(LookupError):
+            await acknowledge_quota_review(self.db, 2, first.id)
+        second = (await request_quota_reset(self.db, 1)).latest_request
+        self.assertNotEqual(first.id, second.id)
+
+        clock.return_value += timedelta(seconds=1)
+        with self.assertRaisesRegex(ValueError, "跨日失效"):
+            await review_quota_reset(self.db, second.id, 2, "approved")
+        await self.db.rollback()
+        queue = await list_quota_resets(self.db, "all", 1, 20)
+        self.assertEqual(queue.pending_count, 0)
+        self.assertEqual([r.status for r in queue.items], ["expired", "rejected"])
+        expired = await list_quota_resets(self.db, "expired", 1, 20)
+        self.assertEqual([r.id for r in expired.items], [second.id])
+        fresh = await get_daily_session_quota(self.db, 1)
+        self.assertEqual(fresh.remaining, 5)
+        self.assertIsNone(fresh.latest_request)
+        self.assertEqual(fresh.notification.id, first.id)
+        await acknowledge_quota_review(self.db, 1, first.id)
+        await acknowledge_quota_review(self.db, 1, first.id)
+        self.assertIsNone((await get_daily_session_quota(self.db, 1)).notification)
 
     async def test_invalid_or_rolled_back_session_does_not_charge(self):
         request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id=1)))
@@ -894,6 +980,7 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
             User.__table__,
             AITask.__table__,
             KaratQuestionSet.__table__,
+            KaratQuotaResetRequest.__table__,
             KaratSession.__table__,
             KaratTranscriptTurn.__table__,
             KaratCodeSnapshot.__table__,

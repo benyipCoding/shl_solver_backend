@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.models.ai_task import AITask, TaskStatus
-from app.models.karat import KaratQuestionSet, KaratSession, KaratTranscriptTurn
+from app.models.karat import KaratQuestionSet, KaratQuotaResetRequest, KaratSession, KaratTranscriptTurn
 from app.schemas.karat import CreateKaratSessionPayload
 from app.schemas.karat_admin import KaratMaintenanceRequest
 from app.services.karat import question_maintenance as maintenance, question_generator as generator
@@ -35,7 +35,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
-        for model in (AITask, KaratQuestionSet, KaratSession, KaratTranscriptTurn):
+        for model in (AITask, KaratQuestionSet, KaratQuotaResetRequest, KaratSession, KaratTranscriptTurn):
             model.__table__.create(engine)
         self.session = Session(engine, expire_on_commit=False)
         self.addCleanup(self.session.close)

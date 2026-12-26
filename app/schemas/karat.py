@@ -87,12 +87,27 @@ class KaratBlueprint(BaseModel):
 # ============================================================
 
 
+class KaratResetRequestSummary(BaseModel):
+    id: int
+    status: Literal["pending", "approved", "rejected"]
+    created_at: datetime
+    reviewed_at: datetime | None = None
+
+
+class KaratResetNotification(BaseModel):
+    id: int
+    status: Literal["approved", "rejected"]
+    message: str
+
+
 class KaratDailySessionQuota(BaseModel):
     limit: int
     used: int
     remaining: int
     resets_at: datetime
     timezone: str
+    latest_request: KaratResetRequestSummary | None = None
+    notification: KaratResetNotification | None = None
 
 
 class CreateKaratSessionPayload(BaseModel):
