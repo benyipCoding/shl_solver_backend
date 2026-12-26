@@ -64,6 +64,7 @@ from app.services.karat.session_planner import (
     build_session_plan,
     resolve_session_blueprint,
 )
+from app.services.karat.session_quota import check_session_creation_quota
 from app.services.karat.stt import karat_stt_service
 from app.services.karat.tts import karat_tts_service, sanitize_for_speech
 from app.services.token_record import token_record_service
@@ -366,6 +367,8 @@ class KaratOrchestratorService:
             payload.evaluator_model_key, DEFAULT_KARAT_EVALUATOR_MODEL
         )
 
+        # Seed sync may commit. Acquire the quota lock only after it finishes.
+        created_at = await check_session_creation_quota(db, user_id)
         parent_session: KaratSession | None = None
         excluded_qset_ids: set[int] = set()
         if payload.redo_from_session_uid:
@@ -436,6 +439,7 @@ class KaratOrchestratorService:
 
         session = KaratSession(
             user_id=user_id,
+            created_at=created_at,
             question_set_id=question_set.id,
             parent_session_id=parent_session.id if parent_session else None,
             domain=payload.domain,
@@ -464,9 +468,11 @@ class KaratOrchestratorService:
         session.latest_code_by_part = initial_code_by_part
 
         db.add(session)
+        await db.flush()
+        # A failure assembling the initial response must not consume a slot.
+        detail = await self.get_session_detail(db, session.session_uid, user_id)
         await db.commit()
-        await db.refresh(session)
-        return await self.get_session_detail(db, session.session_uid, user_id)
+        return detail
 
     async def _pick_question_set(
         self,

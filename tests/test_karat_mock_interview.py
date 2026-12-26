@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
 import unittest
@@ -21,6 +22,7 @@ from app.models.karat import (
     KaratTranscriptTurn,
 )
 from app.models.user import User
+from app.router.karat import create_karat_session, get_karat_options, get_karat_session_quota
 from app.schemas.karat import (
     CodingTestCaseBlueprint,
     CreateKaratSessionPayload,
@@ -49,6 +51,7 @@ from app.services.karat.seed_questions import (
     ensure_seed_question_sets,
     get_all_seed_question_sets,
 )
+from app.services.karat.session_quota import get_daily_session_quota
 from app.services.karat.stt import sanitize_stt_transcript
 
 
@@ -72,6 +75,12 @@ class AsyncSessionAdapter:
 
     async def get(self, entity, ident):
         return self.session.get(entity, ident)
+
+    def get_bind(self):
+        return self.session.get_bind()
+
+    async def flush(self):
+        self.session.flush()
 
     def add(self, item):
         self.session.add(item)
@@ -310,6 +319,64 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         self.session.close()
         self.engine.dispose()
 
+    async def test_daily_quota_is_per_account_and_resets_at_beijing_midnight(self):
+        request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id=1)))
+        now = datetime(2026, 12, 31, 15, 59, 59, 999999, tzinfo=timezone.utc)
+        clock = self.enterContext(patch("app.services.karat.session_quota._now_utc", return_value=now))
+        practice = CreateKaratSessionPayload(domain="backend", mode="practice", language="python")
+        first = await create_karat_session(request, practice, self.db)
+        self.assertEqual(first.code, 200)
+        redo = CreateKaratSessionPayload(
+            domain="data", language="sql", mode="exam", redo_from_session_uid=first.data.session_uid,
+        )
+        for used in range(2, 6):
+            result = await create_karat_session(request, redo, self.db)
+            self.assertEqual(result.code, 200)
+            self.assertEqual(result.data.parent_session_uid, first.data.session_uid)
+            quota = (await get_karat_session_quota(request, self.db)).data
+            self.assertEqual((quota.limit, quota.used, quota.remaining), (5, used, 5 - used))
+
+        # Re-entering an existing session remains allowed, and hiding one never refunds a slot.
+        await self.orchestrator.soft_delete_session(self.db, result.data.session_uid, 1)
+        for _ in range(2):
+            await self.orchestrator.start_session(self.db, first.data.session_uid, 1)
+        for payload in (practice, redo):
+            denied = await create_karat_session(request, payload, self.db)
+            self.assertEqual(denied.code, 429)
+            self.assertIn("00:00", denied.message)
+        self.assertEqual(self.session.query(KaratSession).count(), 5)
+        with (
+            patch("app.router.karat.llms_service.list_all", return_value=[]),
+            patch("app.router.karat.karat_sandbox_service.check_health", return_value={"ok": True}),
+        ):
+            options = await get_karat_options(request, self.db)
+        quota = options.data["daily_session_quota"]
+        self.assertEqual(quota.remaining, 0)
+        self.assertEqual(quota.timezone, "Asia/Shanghai")
+        self.assertEqual(quota.resets_at.isoformat(), "2027-01-01T00:00:00+08:00")
+        self.assertEqual((await get_daily_session_quota(self.db, 2)).remaining, 5)
+        other = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id=2)))
+        self.assertEqual((await create_karat_session(other, practice, self.db)).code, 200)
+
+        clock.return_value = now + timedelta(microseconds=1)
+        self.assertEqual((await get_karat_session_quota(request, self.db)).data.remaining, 5)
+        self.assertEqual((await create_karat_session(request, practice, self.db)).code, 200)
+        self.assertEqual((await get_karat_session_quota(request, self.db)).data.remaining, 4)
+        self.assertEqual((await get_daily_session_quota(self.db, 1, now=now)).used, 5)
+
+    async def test_invalid_or_rolled_back_session_does_not_charge(self):
+        request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id=1)))
+        invalid = CreateKaratSessionPayload(domain="data", language="java")
+        self.assertEqual((await create_karat_session(request, invalid, self.db)).code, 400)
+        with patch(
+            "app.router.karat.karat_orchestrator_service.get_session_detail",
+            side_effect=ValueError("cannot assemble exam"),
+        ):
+            result = await create_karat_session(request, CreateKaratSessionPayload(), self.db)
+        self.assertEqual(result.code, 400)
+        self.assertEqual((await get_daily_session_quota(self.db, 1)).remaining, 5)
+        self.assertEqual(self.session.query(KaratSession).count(), 0)
+
     async def test_every_lobby_language_has_a_playable_seed_set(self):
         sets = await self.orchestrator.list_question_sets(self.db)
         for domain in KARAT_DOMAINS:
@@ -357,7 +424,10 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         options = await self.orchestrator.list_question_sets(self.db, "data")
         by_slug = {q["slug"]: q for q in options}
         self.assertEqual(len(by_slug), 12)
-        for item in DATA_SEED_SETS:
+        # Test each set's two styles on a separate day.
+        clock = self.enterContext(patch("app.services.karat.session_quota._now_utc"))
+        for day, item in enumerate(DATA_SEED_SETS):
+            clock.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)
             q = by_slug[item["slug"]]
             language, = q["supported_languages"]
             for style in ("greenfield", "debug_modify"):
@@ -1711,6 +1781,12 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
         dq_topics_by_run: list[set[str]] = []
         drawn_p2_or_p3_detail = None
 
+        # The last creation is just after midnight in Beijing. History must still de-duplicate.
+        now = datetime(2026, 1, 1, 15, 55, tzinfo=timezone.utc)
+        self.enterContext(patch(
+            "app.services.karat.session_quota._now_utc",
+            side_effect=[now + timedelta(minutes=i) for i in range(6)],
+        ))
         for _ in range(6):
             detail = await self.orchestrator.create_session(
                 self.db,

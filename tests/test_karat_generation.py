@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -144,7 +145,7 @@ class GenerationPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.session.commit()
         self.db = MagicMock(spec=AsyncSession)
         self.db.__aenter__.return_value = self.db
-        for method in ("add", "execute", "get", "flush", "commit", "rollback", "refresh"):
+        for method in ("add", "execute", "get", "get_bind", "flush", "commit", "rollback", "refresh"):
             getattr(self.db, method).side_effect = getattr(self.session, method)
         self.enterContext(patch.object(generator.db_client, "async_session", return_value=self.db))
         self.usage = self.enterContext(patch.object(generator.token_record_service, "record_token_usage"))
@@ -176,6 +177,12 @@ class GenerationPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(row.is_seeded)
         service = KaratOrchestratorService()
         combos = set()
+        # Draw all six variants across two days for the same learner.
+        now = datetime(2026, 1, 1, 15, 55, tzinfo=timezone.utc)
+        self.enterContext(patch(
+            "app.services.karat.session_quota._now_utc",
+            side_effect=[now + timedelta(minutes=i) for i in range(6)],
+        ))
         for _ in range(6):
             detail = await service.create_session(self.db, 1, CreateKaratSessionPayload(
                 domain="data", level="junior", question_set_id=row.id, language="python",

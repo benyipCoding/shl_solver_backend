@@ -87,6 +87,14 @@ class KaratBlueprint(BaseModel):
 # ============================================================
 
 
+class KaratDailySessionQuota(BaseModel):
+    limit: int
+    used: int
+    remaining: int
+    resets_at: datetime
+    timezone: str
+
+
 class CreateKaratSessionPayload(BaseModel):
     domain: KaratDomain = "backend"
     level: KaratLevel = "mid"

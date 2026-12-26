@@ -46,6 +46,7 @@ from app.schemas.karat import (
     GenerateQuestionSetPayload,
     KaratAdminAutopilotPayload,
     KaratAdminAutopilotResponse,
+    KaratDailySessionQuota,
     KaratEvaluationReport,
     KaratHistoryItem,
     KaratSessionDetail,
@@ -73,6 +74,7 @@ from app.services.karat.evaluator import (
 from app.services.karat.orchestrator import karat_orchestrator_service
 from app.services.karat.question_generator import background_karat_generate_question_task
 from app.services.karat.sandbox import SandboxUnavailableError, karat_sandbox_service
+from app.services.karat.session_quota import DailySessionLimitReached, get_daily_session_quota
 from app.services.karat.tts import karat_tts_service
 from app.services.llms import llms_service
 from app.utils.helpers import ai_rate_limit_key
@@ -91,7 +93,7 @@ public_router = APIRouter(
 
 
 @router.get("/options", response_model=APIResponse)
-async def get_karat_options(db: AsyncSession = Depends(get_db)):
+async def get_karat_options(request: Request, db: AsyncSession = Depends(get_db)):
     """Return available domains, levels, templates, accents, speech rates, models & question sets."""
     all_llms = await llms_service.list_all(db)
     llm_by_key = {m.key: m for m in all_llms}
@@ -180,8 +182,15 @@ async def get_karat_options(db: AsyncSession = Depends(get_db)):
             },
             "question_sets": question_sets,
             "sandbox_health": sandbox_health,
+            "daily_session_quota": await get_daily_session_quota(db, request.state.user.id),
         }
     )
+
+
+@router.get("/session-quota", response_model=APIResponse[KaratDailySessionQuota])
+async def get_karat_session_quota(request: Request, db: AsyncSession = Depends(get_db)):
+    """Read the signed-in user's remaining creations without loading the exam catalog."""
+    return APIResponse(data=await get_daily_session_quota(db, request.state.user.id))
 
 
 @router.get("/sandbox/health", response_model=APIResponse)
@@ -210,7 +219,11 @@ async def create_karat_session(
     try:
         detail = await karat_orchestrator_service.create_session(db, user_id, payload)
         return APIResponse(data=detail)
+    except DailySessionLimitReached as exc:
+        await db.rollback()
+        return APIResponse(code=429, message=str(exc))
     except ValueError as exc:
+        await db.rollback()
         return APIResponse(code=400, message=str(exc))
 
 
