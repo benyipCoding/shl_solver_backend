@@ -54,6 +54,7 @@ class AdminService:
         is_active: Optional[bool] = None,
         is_staff: Optional[bool] = None,
         is_superuser: Optional[bool] = None,
+        is_karat_admin: Optional[bool] = None,
         can_use_karat_autopilot: Optional[bool] = None,
         start_at=None,
         end_at=None,
@@ -75,6 +76,8 @@ class AdminService:
             filters.append(User.is_staff == is_staff)
         if is_superuser is not None:
             filters.append(User.is_superuser == is_superuser)
+        if is_karat_admin is not None:
+            filters.append(User.is_karat_admin == is_karat_admin)
         if can_use_karat_autopilot is not None:
             filters.append(User.can_use_karat_autopilot == can_use_karat_autopilot)
         if start_at is not None:
@@ -138,6 +141,7 @@ class AdminService:
                     "is_active": user.is_active,
                     "is_staff": user.is_staff,
                     "is_superuser": user.is_superuser,
+                    "is_karat_admin": user.is_karat_admin,
                     "can_use_karat_autopilot": bool(user.can_use_karat_autopilot),
                     "total_token_count": user.total_token_count,
                     "free_credits": free_credits,
@@ -190,6 +194,7 @@ class AdminService:
             "is_active": user.is_active,
             "is_staff": user.is_staff,
             "is_superuser": user.is_superuser,
+            "is_karat_admin": user.is_karat_admin,
             "can_use_karat_autopilot": bool(user.can_use_karat_autopilot),
             "total_token_count": user.total_token_count,
             "free_credits": free_credits,
@@ -267,6 +272,8 @@ class AdminService:
             user.is_active = updates["is_active"]
         if "is_staff" in updates:
             user.is_staff = updates["is_staff"]
+        if updates.get("is_karat_admin") is not None:
+            user.is_karat_admin = updates["is_karat_admin"]
         if "can_use_karat_autopilot" in updates:
             user.can_use_karat_autopilot = updates["can_use_karat_autopilot"]
         if "is_superuser" in updates:

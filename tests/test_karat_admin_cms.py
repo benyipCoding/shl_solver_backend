@@ -1,12 +1,16 @@
-"""Unit tests for Superadmin CMS Karat Analytics, Friction Signals, Replay & Question Bank."""
+"""CMS Karat access control, analytics, friction signals, replay and question bank."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import unittest
 
+from fastapi import FastAPI, Request
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.clients.db import get_db
+from app.depends.jwt_guard import verify_karat_admin, verify_superuser
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import (
     KaratCodeSnapshot,
@@ -16,7 +20,9 @@ from app.models.karat import (
     KaratSession,
     KaratTranscriptTurn,
 )
-from app.models.user import User
+from app.models.token_record import TokenRecord
+from app.models.user import User, UserCredit, UserCreditLog
+from app.router import admin, karat, user
 from app.services.karat.admin_analytics import karat_admin_analytics_service
 from app.services.karat.seed_questions import ensure_seed_question_sets
 
@@ -45,6 +51,23 @@ class AsyncSessionAdapter:
 
     async def refresh(self, obj):
         self._s.refresh(obj)
+
+
+class KaratAdminRouteTest(unittest.TestCase):
+    def test_all_other_admin_routes_require_superuser(self):
+        insights = {
+            ("GET", "/admin/karat/overview"),
+            ("GET", "/admin/karat/sessions"),
+            ("GET", "/admin/karat/sessions/{session_uid}"),
+            ("GET", "/admin/karat/sessions/{session_uid}/report"),
+            ("GET", "/admin/karat/question-sets"),
+            ("POST", "/admin/karat/sessions/{session_uid}/share"),
+        }
+        for route in admin.router.routes:
+            for method in route.methods:
+                key = (method, route.path)
+                required = verify_karat_admin if key in insights else verify_superuser
+                self.assertIn(required, [dep.call for dep in route.dependant.dependencies], key)
 
 
 class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
@@ -213,7 +236,7 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
                 },
                 part_breakdown_json=[],
                 hidden_test_summary_json={},
-                english_diagnostics_json={},
+                english_diagnostics_json={"fluency_summary": "Clear", "vocabulary_feedback": "Good"},
                 debrief_json={"pacing_diagnosis": "Part 1 slightly slow."},
                 debrief_chat_json=[
                     {"role": "user", "content": "Part 1 为什么时间复杂度不是 O(N^2)？", "created_at": now.isoformat()},
@@ -247,6 +270,92 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.sync_db.close()
         self.engine.dispose()
+
+    async def test_karat_role_grant_read_share_and_revocation(self):
+        for table in (UserCredit.__table__, UserCreditLog.__table__, TokenRecord.__table__):
+            table.create(self.engine)
+        self.sync_db.add_all([
+            User(id=103, username="super", email="super@example.com", password="x", is_superuser=True),
+            User(id=104, username="manager", email="manager@example.com", password="x"),
+            User(id=105, username="staff", email="staff@example.com", password="x",
+                 is_staff=True, can_use_karat_autopilot=True),
+        ])
+        self.sync_db.commit()
+        app = FastAPI()
+        for router in (admin.router, user.router, karat.router, karat.public_router):
+            app.include_router(router)
+
+        @app.middleware("http")
+        async def identity(request: Request, call_next):
+            user_id = request.headers.get("x-test-user")
+            request.state.user = self.sync_db.get(User, int(user_id)) if user_id else None
+            return await call_next(request)
+
+        async def database():
+            yield self.db
+
+        app.dependency_overrides[get_db] = database
+        client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+        self.addAsyncCleanup(client.aclose)
+        superuser = {"x-test-user": "103"}
+        manager = {"x-test-user": "104"}
+        overview = "/admin/karat/overview"
+        target = "/admin/users/104"
+        session = "/admin/karat/sessions/sess-001"
+        share = f"{session}/share"
+        grant = {"is_karat_admin": True}
+
+        self.assertEqual((await client.get(overview)).status_code, 401)
+        for headers in (manager, {"x-test-user": "105"}):
+            self.assertEqual((await client.get(overview, headers=headers)).status_code, 403)
+            self.assertEqual((await client.post(share, headers=headers)).status_code, 403)
+            self.assertEqual((await client.patch(target, json=grant, headers=headers)).status_code, 403)
+        self.assertFalse((await client.get("/user/me", headers=manager)).json()["data"]["is_karat_admin"])
+
+        updated = (await client.patch(target, json=grant, headers=superuser)).json()["data"]
+        self.assertTrue(updated["is_karat_admin"])
+        for flag in ("is_superuser", "is_staff", "can_use_karat_autopilot"):
+            self.assertFalse(updated[flag])
+        self.assertTrue((await client.get("/user/me", headers=manager)).json()["data"]["is_karat_admin"])
+        filtered = (await client.get("/admin/users?is_karat_admin=true", headers=superuser)).json()
+        self.assertEqual([item["id"] for item in filtered["data"]["items"]], [104])
+        for path in (overview, "/admin/karat/sessions", session, f"{session}/report", "/admin/karat/question-sets"):
+            with self.subTest(path=path):
+                response = await client.get(path, headers=manager)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["code"], 200)
+
+        link = (await client.post(share, headers=manager)).json()["data"]
+        self.assertTrue(link["is_shared"])
+        again = (await client.post(share, headers=manager)).json()["data"]
+        self.assertEqual(again["share_token"], link["share_token"])
+        self.assertEqual((await client.get(link["share_path"])).json()["code"], 200)
+        for method, path, body in (
+            ("DELETE", share, None),
+            ("GET", "/admin/users", None),
+            ("PATCH", target, {"is_superuser": True}),
+            ("PATCH", "/admin/users/101", grant),
+            ("GET", "/admin/wallets", None),
+            ("GET", "/admin/karat/question-sets/maintenance", None),
+            ("POST", "/admin/karat/question-sets/maintenance", {"action": "scan"}),
+            ("PATCH", "/admin/karat/question-sets/1", {"verification_status": "disabled"}),
+            ("GET", "/admin/karat/quota-reset-requests", None),
+            ("PATCH", "/admin/karat/quota-reset-requests/1", {"decision": "approved"}),
+        ):
+            with self.subTest(method=method, path=path):
+                response = await client.request(method, path, json=body, headers=manager)
+                self.assertEqual(response.status_code, 403)
+        # The new role doesn't change ownership on the candidate's private endpoints.
+        private = await client.get("/karat/sessions/sess-001/report", headers=manager)
+        self.assertEqual(private.json()["code"], 403)
+        self.assertEqual((await client.get(overview, headers=superuser)).status_code, 200)
+        self.assertFalse((await client.delete(share, headers=superuser)).json()["data"]["is_shared"])
+        for changes in ({"is_active": False}, {"is_karat_admin": False, "is_active": True}):
+            result = await client.patch(target, json=changes, headers=superuser)
+            self.assertEqual(result.json()["code"], 200)
+            self.assertEqual((await client.get(overview, headers=manager)).status_code, 403)
+            self.assertEqual((await client.post(share, headers=manager)).status_code, 403)
+        self.assertFalse((await client.get("/user/me", headers=manager)).json()["data"]["is_karat_admin"])
 
     async def test_overview_kpis_funnel_redo_lift_and_voc(self):
         ov = await karat_admin_analytics_service.get_overview(self.db, days=30)

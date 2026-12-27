@@ -29,7 +29,7 @@ from fastapi.exceptions import RequestValidationError
 openapi_tags = [
     {
         "name": "Admin",
-        "description": "仅超级管理员可访问的后台管理接口。认证支持 Cookie 中的 access_token，或 Authorization: Bearer <token> 请求头。",
+        "description": "后台管理接口由超级管理员访问。Karat 管理员还可查看 Karat 洞察并开启公开只读分享。",
     }
 ]
 
@@ -41,7 +41,7 @@ app = FastAPI(
         "SHL Solver 后端接口文档。\n\n"
         "- 全部接口统一挂载在 /api_v1 前缀下。\n"
         "- 需要登录的接口支持两种认证方式：浏览器 Cookie(access_token) 或 Authorization: Bearer <token>。\n"
-        "- /api_v1/admin 下的接口仅允许 is_superuser=true 的用户访问。"
+        "- /api_v1/admin 下除 Karat 洞察查询与开启分享外，其余接口仅允许超级管理员访问。"
     ),
     openapi_tags=openapi_tags,
     lifespan=lifespan,

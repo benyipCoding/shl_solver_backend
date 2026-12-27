@@ -1,4 +1,5 @@
 """Account-wide Karat creation limit and same-day, administrator-approved resets."""
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -7,10 +8,12 @@ from sqlalchemy import and_, case, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.core.config import settings
 from app.models.karat import KaratQuotaResetRequest, KaratSession
 from app.models.user import User
 from app.schemas.karat import KaratDailySessionQuota, KaratResetNotification, KaratResetRequestSummary
 from app.schemas.karat_admin import KaratAdminResetItem, KaratAdminResetList
+from app.utils.alert_utils import send_email_alert
 
 
 DAILY_SESSION_LIMIT = 5
@@ -116,7 +119,34 @@ async def check_session_creation_quota(db: AsyncSession, user_id: int) -> dateti
     return now
 
 
-async def request_quota_reset(db: AsyncSession, user_id: int) -> KaratDailySessionQuota:
+@dataclass(frozen=True)
+class QuotaResetCreated:
+    request_id: int
+    user_id: int
+    sessions_today: int
+    created_at: datetime
+
+
+def notify_quota_reset_requested(created: QuotaResetCreated, username: str) -> None:
+    submitted = created.created_at.astimezone(DAY_ZONE)
+    deadline = _day_start(submitted) + timedelta(days=1)
+    cms_url = f"{settings.frontend_base_url.rstrip('/')}/cms/karat"
+    name = " ".join(username.split())
+    send_email_alert(
+        f"{name}（用户 #{created.user_id}）申请重置今天的 Karat 开考额度。\n\n"
+        f"申请编号 #{created.request_id}\n"
+        f"申请时间 {submitted:%Y-%m-%d %H:%M:%S}（北京时间）\n"
+        f"申请时当天已开考 {created.sessions_today} 场\n\n"
+        f"请在 {deadline:%Y-%m-%d %H:%M}（北京时间）前，"
+        f"到 CMS 的「Karat 洞察」中打开「额度重置申请」进行审批。\n{cms_url}",
+        subject=f"【Karat】开考额度重置申请 #{created.request_id} 待审批",
+    )
+
+
+async def request_quota_reset(
+    db: AsyncSession, user_id: int,
+) -> tuple[KaratDailySessionQuota, QuotaResetCreated | None]:
+    """Only the transaction that inserts a new request returns a notification event."""
     now = await _lock_account(db, user_id)
     start = _day_start(now)
     usage = (await db.execute(_usage_query(user_id, start))).one()
@@ -127,14 +157,17 @@ async def request_quota_reset(db: AsyncSession, user_id: int) -> KaratDailySessi
         KaratQuotaResetRequest.quota_date == start.date(),
         KaratQuotaResetRequest.status == "pending",
     ))
+    created = None
     if pending.scalar_one_or_none() is None:
-        db.add(KaratQuotaResetRequest(
+        row = KaratQuotaResetRequest(
             user_id=user_id, quota_date=start.date(), sessions_today=usage.total, created_at=now,
-        ))
+        )
+        db.add(row)
         await db.flush()
+        created = QuotaResetCreated(row.id, user_id, usage.total, now)
     quota = await get_daily_session_quota(db, user_id, now=now)
     await db.commit()
-    return quota
+    return quota, created
 
 
 async def review_quota_reset(

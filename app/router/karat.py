@@ -78,6 +78,7 @@ from app.services.karat.session_quota import (
     DailySessionLimitReached,
     acknowledge_quota_review,
     get_daily_session_quota,
+    notify_quota_reset_requested,
     request_quota_reset,
 )
 from app.services.karat.tts import karat_tts_service
@@ -199,12 +200,18 @@ async def get_karat_session_quota(request: Request, db: AsyncSession = Depends(g
 
 
 @router.post("/session-quota/reset-requests", response_model=APIResponse[KaratDailySessionQuota])
-async def apply_for_karat_quota_reset(request: Request, db: AsyncSession = Depends(get_db)):
+async def apply_for_karat_quota_reset(
+    request: Request, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db),
+):
+    user = request.state.user
     try:
-        return APIResponse(data=await request_quota_reset(db, request.state.user.id))
+        quota, created = await request_quota_reset(db, user.id)
     except ValueError as exc:
         await db.rollback()
         return APIResponse(code=409, message=str(exc))
+    if created is not None:
+        background_tasks.add_task(notify_quota_reset_requested, created, user.username)
+    return APIResponse(data=quota)
 
 
 @router.post("/session-quota/reset-requests/{request_id}/read", response_model=APIResponse)

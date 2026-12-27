@@ -11,6 +11,7 @@ class UserSerializer(BaseModel):
     email: EmailStr
     is_staff: bool
     is_superuser: bool
+    is_karat_admin: bool = False
     can_use_karat_autopilot: bool = False
     # is_active: bool
     model_config = {"from_attributes": True}

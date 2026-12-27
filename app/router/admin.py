@@ -5,7 +5,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.db import get_db
-from app.depends.jwt_guard import verify_superuser
+from app.depends.jwt_guard import verify_karat_admin, verify_superuser
 from app.models.shl_solver import ActionType
 from app.models.user import CreditType, User
 from app.schemas.admin import (
@@ -59,14 +59,12 @@ from app.services.fxcm_market_sync import (
 )
 
 
-router = APIRouter(
-    prefix="/admin",
-    tags=["Admin"],
-    dependencies=[Depends(verify_superuser)],
-)
+superuser_router = APIRouter(dependencies=[Depends(verify_superuser)])
+# Only explicitly selected insight endpoints can use this less privileged router.
+karat_insights_router = APIRouter(dependencies=[Depends(verify_karat_admin)])
 
 
-@router.get(
+@superuser_router.get(
     "/users",
     response_model=APIResponse[AdminUserListResponse],
     summary="分页查询用户列表",
@@ -79,6 +77,7 @@ async def list_admin_users(
     is_active: Optional[bool] = Query(None, description="按账号启用状态过滤"),
     is_staff: Optional[bool] = Query(None, description="按员工账号状态过滤"),
     is_superuser: Optional[bool] = Query(None, description="按超级管理员状态过滤"),
+    is_karat_admin: Optional[bool] = Query(None, description="按 Karat 管理员角色过滤"),
     can_use_karat_autopilot: Optional[bool] = Query(
         None, description="按 Karat 直通车测试权限过滤"
     ),
@@ -100,6 +99,7 @@ async def list_admin_users(
         is_active=is_active,
         is_staff=is_staff,
         is_superuser=is_superuser,
+        is_karat_admin=is_karat_admin,
         can_use_karat_autopilot=can_use_karat_autopilot,
         start_at=start_at,
         end_at=end_at,
@@ -111,7 +111,7 @@ async def list_admin_users(
     return APIResponse(data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/users/{user_id}",
     response_model=APIResponse[AdminUserDetail],
     summary="获取用户详情",
@@ -125,11 +125,11 @@ async def get_admin_user_detail(
     return APIResponse(data=data)
 
 
-@router.patch(
+@superuser_router.patch(
     "/users/{user_id}",
     response_model=APIResponse[AdminUserDetail],
     summary="更新用户资料和权限",
-    description="支持修改用户名、邮箱、手机号，以及 is_active、is_staff、is_superuser、can_use_karat_autopilot 等后台管理字段。",
+    description="仅超级管理员可修改用户资料、账号状态、员工与管理员角色、Karat 直通车权限。",
 )
 async def update_admin_user(
     user_id: int,
@@ -146,7 +146,7 @@ async def update_admin_user(
     return APIResponse(message="用户信息更新成功", data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/wallets",
     response_model=APIResponse[AdminWalletListResponse],
     summary="分页查询钱包列表",
@@ -190,7 +190,7 @@ async def list_admin_wallets(
     return APIResponse(data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/wallets/{user_id}",
     response_model=APIResponse[AdminWalletSummary],
     summary="获取用户钱包详情",
@@ -204,7 +204,7 @@ async def get_admin_wallet_detail(
     return APIResponse(data=data)
 
 
-@router.post(
+@superuser_router.post(
     "/wallets/{user_id}/recharge",
     response_model=APIResponse[AdminWalletRechargeResponse],
     summary="给用户钱包充值",
@@ -223,7 +223,7 @@ async def recharge_admin_wallet(
     return APIResponse(message="钱包充值成功", data=data)
 
 
-@router.post(
+@superuser_router.post(
     "/wallets/{user_id}/deduct",
     response_model=APIResponse[AdminWalletDeductResponse],
     summary="人工扣减用户算力",
@@ -243,7 +243,7 @@ async def deduct_admin_wallet(
     return APIResponse(message="算力扣减成功", data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/credit-logs",
     response_model=APIResponse[AdminCreditLogListResponse],
     summary="分页查询消费记录",
@@ -284,7 +284,7 @@ async def list_admin_credit_logs(
     return APIResponse(data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/credit-logs/{log_id}",
     response_model=APIResponse[AdminCreditLogItem],
     summary="获取单条消费记录详情",
@@ -297,7 +297,7 @@ async def get_admin_credit_log_detail(
     return APIResponse(data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/token-records",
     response_model=APIResponse[AdminTokenRecordListResponse],
     summary="分页查询 Token 记录",
@@ -342,7 +342,7 @@ async def list_admin_token_records(
     return APIResponse(data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/token-records/{record_id}",
     response_model=APIResponse[AdminTokenRecordItem],
     summary="获取单条 Token 记录详情",
@@ -355,7 +355,7 @@ async def get_admin_token_record_detail(
     return APIResponse(data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/market-data/status",
     response_model=APIResponse[AdminFXCMMarketSyncStatusResponse],
     summary="查看 FXCM 市场数据同步状态",
@@ -369,7 +369,7 @@ async def get_market_data_sync_status(
     return APIResponse(data=AdminFXCMMarketSyncStatusResponse.model_validate(payload))
 
 
-@router.post(
+@superuser_router.post(
     "/market-data/sync",
     response_model=APIResponse[AdminFXCMMarketSyncTriggerResponse],
     summary="手动触发 FXCM 市场数据同步",
@@ -402,7 +402,7 @@ async def trigger_market_data_sync(
 # ============================================================
 
 
-@router.get(
+@karat_insights_router.get(
     "/karat/overview",
     response_model=APIResponse[KaratAdminOverviewResponse],
     summary="获取 Karat 模拟考全景运营洞察与体验诊断",
@@ -417,7 +417,7 @@ async def get_admin_karat_overview(
     return APIResponse(data=data)
 
 
-@router.get(
+@karat_insights_router.get(
     "/karat/sessions",
     response_model=APIResponse[KaratAdminSessionListResponse],
     summary="分页查询 Karat 模拟考场次明细与异常标记",
@@ -469,7 +469,7 @@ async def list_admin_karat_sessions(
     return APIResponse(data=data)
 
 
-@router.get(
+@karat_insights_router.get(
     "/karat/sessions/{session_uid}",
     response_model=APIResponse[KaratAdminSessionDetailResponse],
     summary="获取单场 Karat 模拟考全景回放详情（逐字稿/延迟/代码快照/复盘私教）",
@@ -487,7 +487,7 @@ async def get_admin_karat_session_detail(
         return APIResponse(code=404, message=str(exc))
 
 
-@router.get(
+@superuser_router.get(
     "/karat/quota-reset-requests", response_model=APIResponse[KaratAdminResetList],
     summary="查看 Karat 当日开考额度重置申请与审批记录",
 )
@@ -500,7 +500,7 @@ async def list_karat_quota_resets(
     return APIResponse(data=await list_quota_resets(db, status, page, page_size))
 
 
-@router.patch(
+@superuser_router.patch(
     "/karat/quota-reset-requests/{request_id}", response_model=APIResponse,
     summary="同意或拒绝 Karat 当日开考额度重置申请",
 )
@@ -519,7 +519,7 @@ async def review_karat_quota_reset(
         return APIResponse(code=409, message=str(exc))
 
 
-@router.get(
+@karat_insights_router.get(
     "/karat/question-sets",
     response_model=APIResponse[list[KaratAdminQuestionSetItem]],
     summary="获取 Karat 题库健康度与使用指标",
@@ -531,7 +531,7 @@ async def list_admin_karat_question_sets(
     return APIResponse(data=data)
 
 
-@router.get(
+@superuser_router.get(
     "/karat/question-sets/maintenance",
     response_model=APIResponse[KaratMaintenanceResponse],
     summary="查看 AI 题库检查或修复进度及可用模型",
@@ -540,7 +540,7 @@ async def get_karat_maintenance(db: AsyncSession = Depends(get_db)):
     return APIResponse(data=await maintenance_status(db))
 
 
-@router.post(
+@superuser_router.post(
     "/karat/question-sets/maintenance",
     response_model=APIResponse[KaratMaintenanceResponse],
     summary="检查 AI 题库或修复选中的问题题组",
@@ -559,7 +559,7 @@ async def run_karat_maintenance(
     return APIResponse(data=data)
 
 
-@router.patch(
+@superuser_router.patch(
     "/karat/question-sets/{question_set_id}",
     response_model=APIResponse[KaratAdminQuestionSetItem],
     summary="启用或禁用 Karat 题组",
@@ -582,10 +582,10 @@ async def update_admin_karat_question_set(
         return APIResponse(code=409, message=str(exc))
 
 
-@router.get(
+@karat_insights_router.get(
     "/karat/sessions/{session_uid}/report",
     response_model=APIResponse[KaratEvaluationReport],
-    summary="超管获取任意 Karat 场次的完整评估报告（用于导出 PDF / Markdown）",
+    summary="获取任意 Karat 场次的完整评估报告（用于导出 PDF / Markdown）",
 )
 async def get_admin_karat_session_report(
     session_uid: str,
@@ -600,10 +600,10 @@ async def get_admin_karat_session_report(
         return APIResponse(code=404, message=str(exc))
 
 
-@router.post(
+@karat_insights_router.post(
     "/karat/sessions/{session_uid}/share",
     response_model=APIResponse[KaratShareStatusResponse],
-    summary="超管开启或获取指定 Karat 场次的只读分享链接",
+    summary="开启或获取指定 Karat 场次的只读分享链接",
 )
 async def enable_admin_karat_session_share(
     session_uid: str,
@@ -618,7 +618,7 @@ async def enable_admin_karat_session_share(
         return APIResponse(code=400, message=str(exc))
 
 
-@router.delete(
+@superuser_router.delete(
     "/karat/sessions/{session_uid}/share",
     response_model=APIResponse[KaratShareStatusResponse],
     summary="超管关闭并吊销指定 Karat 场次的只读分享链接",
@@ -632,3 +632,8 @@ async def revoke_admin_karat_session_share(
         return APIResponse(message="已关闭分享链接", data=data)
     except LookupError as exc:
         return APIResponse(code=404, message=str(exc))
+
+
+router = APIRouter(prefix="/admin", tags=["Admin"])
+router.include_router(superuser_router)
+router.include_router(karat_insights_router)

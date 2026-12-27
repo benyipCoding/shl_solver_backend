@@ -3,14 +3,17 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from email import message_from_string, policy
 import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from fastapi import BackgroundTasks
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.karat_models import KARAT_DOMAINS
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import (
@@ -23,7 +26,12 @@ from app.models.karat import (
     KaratTranscriptTurn,
 )
 from app.models.user import User
-from app.router.karat import create_karat_session, get_karat_options, get_karat_session_quota
+from app.router.karat import (
+    apply_for_karat_quota_reset,
+    create_karat_session,
+    get_karat_options,
+    get_karat_session_quota,
+)
 from app.schemas.karat import (
     CodingTestCaseBlueprint,
     CreateKaratSessionPayload,
@@ -60,6 +68,7 @@ from app.services.karat.session_quota import (
     review_quota_reset,
 )
 from app.services.karat.stt import sanitize_stt_transcript
+from app.utils.alert_utils import send_email_alert
 
 
 class AsyncSessionAdapter:
@@ -385,11 +394,13 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         for total in (5, 10):
             for _ in range(5):
                 detail = await self.orchestrator.create_session(self.db, 1, CreateKaratSessionPayload())
-            applied = await request_quota_reset(self.db, 1)
+            applied, created = await request_quota_reset(self.db, 1)
             self.assertEqual(applied.remaining, 0)
             self.assertEqual(applied.latest_request.status, "pending")
             request_id = applied.latest_request.id
-            again = await request_quota_reset(self.db, 1)
+            self.assertEqual((created.request_id, created.sessions_today), (request_id, total))
+            again, duplicate = await request_quota_reset(self.db, 1)
+            self.assertIsNone(duplicate)
             self.assertEqual(again.latest_request.id, request_id)
             queue = await list_quota_resets(self.db, "pending", 1, 20)
             self.assertEqual((queue.pending_count, queue.total), (1, 1))
@@ -410,6 +421,72 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history.items[0].reviewer_username, "reviewer")
         self.assertEqual((await get_daily_session_quota(self.db, 2)).used, 0)
 
+    async def test_reset_emails_admin_after_commit_and_survives_smtp_failure(self):
+        now = datetime(2026, 12, 31, 15, 59, 59, tzinfo=timezone.utc)
+        self.enterContext(patch("app.services.karat.session_quota._now_utc", return_value=now))
+        self.enterContext(patch.multiple(
+            settings, frontend_base_url="https://exam.example.org/", sender_email="admin@example.org",
+            sender_password="test", smtp_server="smtp.example.org", smtp_port=465,
+        ))
+        smtp = self.enterContext(patch("app.utils.alert_utils.smtplib.SMTP_SSL"))
+        server = smtp.return_value.__enter__.return_value
+        request = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id=1, username="engineer")))
+        tasks = BackgroundTasks()
+        refused = await apply_for_karat_quota_reset(request, tasks, self.db)
+        self.assertEqual(refused.code, 409)
+        self.assertFalse(tasks.tasks)
+
+        await ensure_seed_question_sets(self.db)
+        self.enterContext(patch("app.services.karat.orchestrator.ensure_seed_question_sets"))
+        for _ in range(5):
+            await self.orchestrator.create_session(self.db, 1, CreateKaratSessionPayload())
+        with patch.object(self.db, "commit", side_effect=RuntimeError("commit failed")):
+            with self.assertRaisesRegex(RuntimeError, "commit failed"):
+                await apply_for_karat_quota_reset(request, tasks, self.db)
+        await self.db.rollback()
+        self.assertFalse(tasks.tasks)
+
+        result = await apply_for_karat_quota_reset(request, tasks, self.db)
+        request_id = result.data.latest_request.id
+        self.assertEqual(result.code, 200)
+        smtp.assert_not_called()
+        await tasks()
+        smtp.assert_called_once_with("smtp.example.org", 465, timeout=10)
+        server.sendmail.assert_called_once()
+        sender, recipients, text = server.sendmail.call_args.args
+        self.assertEqual((sender, recipients), ("admin@example.org", ["admin@example.org"]))
+        msg = message_from_string(text, policy=policy.default)
+        self.assertEqual(msg["Subject"], f"【Karat】开考额度重置申请 #{request_id} 待审批")
+        for value in ("engineer", "用户 #1", "已开考 5 场", "2026-12-31 23:59:59",
+                      "2027-01-01 00:00", "https://exam.example.org/cms/karat"):
+            self.assertIn(value, msg.get_content())
+
+        await review_quota_reset(self.db, request_id, 1, "rejected")
+        retry_tasks = BackgroundTasks()
+        retry = await apply_for_karat_quota_reset(request, retry_tasks, self.db)
+        self.assertNotEqual(retry.data.latest_request.id, request_id)
+        smtp.side_effect = TimeoutError("SMTP unavailable")
+        with self.assertLogs("app.utils.alert_utils", level="ERROR"):
+            await retry_tasks()
+        self.assertEqual(smtp.call_count, 2)
+        self.assertEqual((await get_daily_session_quota(self.db, 1)).latest_request.status, "pending")
+        duplicate_tasks = BackgroundTasks()
+        await apply_for_karat_quota_reset(request, duplicate_tasks, self.db)
+        self.assertFalse(duplicate_tasks.tasks)
+
+    def test_existing_error_alert_keeps_subject_and_skips_missing_credentials(self):
+        with (
+            patch("app.utils.alert_utils.smtplib.SMTP_SSL") as smtp,
+            patch.multiple(settings, sender_email="admin@example.org", sender_password="test"),
+        ):
+            self.assertTrue(send_email_alert("test error"))
+            text = smtp.return_value.__enter__.return_value.sendmail.call_args.args[2]
+            msg = message_from_string(text, policy=policy.default)
+            self.assertEqual(msg["Subject"], "🚨 SHL App 后端服务异常报警")
+            with patch.object(settings, "sender_password", None), self.assertLogs("app.utils.alert_utils", level="ERROR"):
+                self.assertFalse(send_email_alert("test error"))
+            smtp.assert_called_once()
+
     async def test_rejection_unread_until_owner_acknowledges_and_pending_expires(self):
         clock = self.enterContext(patch(
             "app.services.karat.session_quota._now_utc",
@@ -420,7 +497,8 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("app.services.karat.orchestrator.ensure_seed_question_sets"))
         for _ in range(5):
             await self.orchestrator.create_session(self.db, 1, CreateKaratSessionPayload())
-        first = (await request_quota_reset(self.db, 1)).latest_request
+        first_quota, _ = await request_quota_reset(self.db, 1)
+        first = first_quota.latest_request
         with self.assertRaises(LookupError):
             await acknowledge_quota_review(self.db, 1, first.id)
         await review_quota_reset(self.db, first.id, 2, "rejected")
@@ -430,7 +508,8 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await get_daily_session_quota(self.db, 2)).notification)
         with self.assertRaises(LookupError):
             await acknowledge_quota_review(self.db, 2, first.id)
-        second = (await request_quota_reset(self.db, 1)).latest_request
+        second_quota, _ = await request_quota_reset(self.db, 1)
+        second = second_quota.latest_request
         self.assertNotEqual(first.id, second.id)
 
         clock.return_value += timedelta(seconds=1)

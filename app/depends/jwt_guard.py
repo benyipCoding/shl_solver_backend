@@ -42,6 +42,16 @@ async def verify_superuser(user=Depends(verify_user)):
     return user
 
 
+async def verify_karat_admin(user=Depends(verify_user)):
+    """Access Karat insights and create read-only report links."""
+    if not (user.is_superuser or getattr(user, "is_karat_admin", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Karat administrator access required",
+        )
+    return user
+
+
 async def verify_karat_autopilot_user(user=Depends(verify_user)):
     if not (user.is_superuser or getattr(user, "can_use_karat_autopilot", False)):
         raise HTTPException(

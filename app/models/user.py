@@ -1,5 +1,5 @@
 import enum
-from sqlalchemy import Column, String, Boolean, Integer, Date, BigInteger, Enum
+from sqlalchemy import Column, String, Boolean, Integer, Date, BigInteger, Enum, false
 from app.models.base import Base
 from app.models.mixins import TimestampMixin
 from app.models.shl_solver import ActionType
@@ -16,6 +16,7 @@ class User(Base, TimestampMixin):
     total_token_count = Column(Integer, default=0, nullable=False)
     is_staff = Column(Boolean, default=False)  # 是否是员工账号
     is_superuser = Column(Boolean, default=False)  # 是否是超级管理员账号
+    is_karat_admin = Column(Boolean, default=False, server_default=false(), nullable=False)
     can_use_karat_autopilot = Column(
         Boolean, default=False, server_default="false", nullable=False
     )  # 是否拥有 Karat 模拟考直通车测试权限

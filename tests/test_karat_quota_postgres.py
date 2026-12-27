@@ -52,6 +52,7 @@ class KaratPostgresQuotaTest(unittest.IsolatedAsyncioTestCase):
                                     blueprint_json=bp, is_seeded=True))
             await db.commit()
         self.enterContext(patch("app.services.karat.orchestrator.ensure_seed_question_sets"))
+        self.notify = self.enterContext(patch("app.router.karat.notify_quota_reset_requested"))
 
         async def session():
             async with self.db() as db:
@@ -59,7 +60,7 @@ class KaratPostgresQuotaTest(unittest.IsolatedAsyncioTestCase):
 
         async def user(request: Request):
             user_id = int(request.headers.get("x-test-user", "10"))
-            request.state.user = SimpleNamespace(id=user_id, is_superuser=user_id in (20, 30))
+            request.state.user = SimpleNamespace(id=user_id, username=f"user{user_id}", is_superuser=user_id in (20, 30))
             return request.state.user
 
         app = FastAPI()
@@ -95,6 +96,9 @@ class KaratPostgresQuotaTest(unittest.IsolatedAsyncioTestCase):
         attempts = await asyncio.gather(*(self.client.post(apply_path) for _ in range(5)))
         ids = {r.json()["data"]["latest_request"]["id"] for r in attempts}
         request_id, = ids
+        self.notify.assert_called_once()
+        created, username = self.notify.call_args.args
+        self.assertEqual((created.request_id, created.user_id, username), (request_id, 10, "user10"))
         self.assertEqual((await self.client.get(admin_path)).status_code, 403)
         review_path = f"{admin_path}/{request_id}"
         decision = {"decision": "approved"}
@@ -108,6 +112,7 @@ class KaratPostgresQuotaTest(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([r.json()["code"] for r in reviews], [200, 409])
         starts = await asyncio.gather(*(self.client.post("/karat/sessions", json=body) for _ in range(7)))
         self.assertCountEqual([r.json()["code"] for r in starts], [200] * 5 + [429] * 2)
+        self.notify.assert_called_once()
         async with self.db() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(KaratSession)), 10)
             self.assertEqual(await db.scalar(select(func.count()).select_from(KaratQuotaResetRequest)), 1)

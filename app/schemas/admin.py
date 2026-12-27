@@ -22,6 +22,7 @@ class AdminUserSummary(BaseModel):
     is_active: bool
     is_staff: bool
     is_superuser: bool
+    is_karat_admin: bool = False
     can_use_karat_autopilot: bool = False
     total_token_count: int
     free_credits: int
@@ -49,6 +50,7 @@ class AdminUserUpdateRequest(BaseModel):
     is_active: Optional[bool] = None
     is_staff: Optional[bool] = None
     is_superuser: Optional[bool] = None
+    is_karat_admin: Optional[bool] = None
     can_use_karat_autopilot: Optional[bool] = None
 
     @field_validator("username", "mobile_phone", mode="before")
