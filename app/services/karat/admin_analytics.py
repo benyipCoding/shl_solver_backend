@@ -50,6 +50,7 @@ from app.services.karat.orchestrator import (
 
 STALLED_MINUTES = 90
 HIGH_LATENCY_MS = 5000
+LEGACY_HIGH_LATENCY_MS = 15000
 ACTIVE_PHASES = {
     KaratPhase.LOBBY.value,
     KaratPhase.INTRO.value,
@@ -90,6 +91,62 @@ def _percentile(sorted_vals: list[int], pct: float) -> Optional[int]:
         return None
     idx = min(len(sorted_vals) - 1, max(0, math.ceil(len(sorted_vals) * pct) - 1))
     return int(sorted_vals[idx])
+
+
+def _extract_interviewer_latency(
+    latency_ms: int | None,
+    meta_json: Any,
+) -> tuple[int, bool, dict[str, Optional[int]]]:
+    """Extract AI response latency and whether it uses the new first-response (TTFA) caliber.
+
+    New turns record `meta_json["timing"]["metric"] == "ttfa"`, where `latency_ms` is the
+    perceived first-response latency (TTFA / TTFT after STT finishes).
+    Historical pre-fix turns lacked `meta_json["timing"]` and recorded end-to-end full-turn
+    duration (STT + multi-sentence LLM completion + all sentences' TTS drain).
+    """
+    timing = meta_json.get("timing") if isinstance(meta_json, dict) else None
+    if isinstance(timing, dict) and timing.get("metric"):
+        first_audio = int(timing["first_audio_ms"]) if timing.get("first_audio_ms") else None
+        first_text = int(timing["first_text_ms"]) if timing.get("first_text_ms") else None
+        stt_val = int(timing["stt_ms"]) if timing.get("stt_ms") is not None else None
+        ai_total = int(timing["ai_total_ms"]) if timing.get("ai_total_ms") else None
+        effective = first_audio or first_text or int(latency_ms or 0) or ai_total or 0
+        return (
+            effective,
+            False,
+            {
+                "first_text_ms": first_text,
+                "first_audio_ms": first_audio,
+                "stt_ms": stt_val,
+                "total_stream_ms": ai_total,
+            },
+        )
+    return (
+        int(latency_ms or 0),
+        True,
+        {
+            "first_text_ms": None,
+            "first_audio_ms": None,
+            "stt_ms": None,
+            "total_stream_ms": None,
+        },
+    )
+
+
+def _summarize_session_latencies(
+    ttfa_lats: list[int],
+    legacy_lats: list[int],
+) -> tuple[Optional[int], Optional[int], bool, bool]:
+    """Return (avg_latency_ms, max_latency_ms, latency_is_legacy, is_high_latency)."""
+    if ttfa_lats:
+        avg_lat = int(sum(ttfa_lats) / len(ttfa_lats))
+        max_lat = max(ttfa_lats)
+        return avg_lat, max_lat, False, avg_lat >= HIGH_LATENCY_MS
+    if legacy_lats:
+        avg_lat = int(sum(legacy_lats) / len(legacy_lats))
+        max_lat = max(legacy_lats)
+        return avg_lat, max_lat, True, avg_lat >= LEGACY_HIGH_LATENCY_MS
+    return None, None, False, False
 
 
 def _make_buckets(counts: dict[str, int], label_map: dict[str, str], total: int) -> list[KaratBreakdownBucket]:
@@ -196,7 +253,8 @@ class KaratAdminAnalyticsService:
 
         # Turn latencies & phase reach
         turns_by_session: dict[int, list[KaratTranscriptTurn]] = defaultdict(list)
-        all_ai_latencies: list[int] = []
+        all_ttfa_latencies: list[int] = []
+        all_legacy_latencies: list[int] = []
         if session_ids:
             t_rows = (
                 await db.execute(
@@ -207,8 +265,13 @@ class KaratAdminAnalyticsService:
             ).scalars().all()
             for t in t_rows:
                 turns_by_session[t.session_id].append(t)
-                if t.role == "interviewer" and (t.latency_ms or 0) > 0:
-                    all_ai_latencies.append(int(t.latency_ms))
+                if t.role == "interviewer":
+                    eff_lat, is_leg, _ = _extract_interviewer_latency(t.latency_ms, t.meta_json)
+                    if eff_lat > 0:
+                        if is_leg:
+                            all_legacy_latencies.append(eff_lat)
+                        else:
+                            all_ttfa_latencies.append(eff_lat)
 
         # Code runs & AI-assist code snapshots per session
         code_runs_by_session: dict[int, int] = defaultdict(int)
@@ -296,13 +359,24 @@ class KaratAdminAnalyticsService:
         for s in sessions:
             ev = evals_map.get(s.id)
             turns = turns_by_session.get(s.id, [])
-            ai_lats = [int(t.latency_ms) for t in turns if t.role == "interviewer" and (t.latency_ms or 0) > 0]
-            sess_avg_lat = (sum(ai_lats) / len(ai_lats)) if ai_lats else 0
+            sess_ttfa_lats: list[int] = []
+            sess_legacy_lats: list[int] = []
+            for t in turns:
+                if t.role == "interviewer":
+                    eff_lat, is_leg, _ = _extract_interviewer_latency(t.latency_ms, t.meta_json)
+                    if eff_lat > 0:
+                        if is_leg:
+                            sess_legacy_lats.append(eff_lat)
+                        else:
+                            sess_ttfa_lats.append(eff_lat)
+            _, _, _, sess_is_high_lat = _summarize_session_latencies(
+                sess_ttfa_lats, sess_legacy_lats
+            )
 
             total_tokens += int(s.total_tokens or 0)
             if (s.hint_count or 0) >= 3:
                 high_hint_sessions += 1
-            if sess_avg_lat >= HIGH_LATENCY_MS:
+            if sess_is_high_lat:
                 high_latency_sessions += 1
             if (s.unlocked_part or 0) >= 1 and code_runs_by_session.get(s.id, 0) == 0:
                 zero_code_run_coding += 1
@@ -421,9 +495,13 @@ class KaratAdminAnalyticsService:
                             )
                         )
 
-        all_ai_latencies.sort()
-        avg_latency_ms = int(sum(all_ai_latencies) / len(all_ai_latencies)) if all_ai_latencies else None
-        p95_latency_ms = _percentile(all_ai_latencies, 0.95)
+        primary_latencies = all_ttfa_latencies if all_ttfa_latencies else all_legacy_latencies
+        overview_latency_is_legacy = (not all_ttfa_latencies) and bool(all_legacy_latencies)
+        primary_latencies.sort()
+        avg_latency_ms = (
+            int(sum(primary_latencies) / len(primary_latencies)) if primary_latencies else None
+        )
+        p95_latency_ms = _percentile(primary_latencies, 0.95)
         avg_score = round(sum(scores) / len(scores), 1) if scores else None
         pass_rate = round((passed_evals / len(scores)) * 100, 1) if scores else 0.0
         redo_rate = round((redo_sessions / total_sessions) * 100, 1) if total_sessions else 0.0
@@ -543,6 +621,7 @@ class KaratAdminAnalyticsService:
             redo_avg_delta=redo_avg_delta,
             avg_latency_ms=avg_latency_ms,
             p95_latency_ms=p95_latency_ms,
+            latency_is_legacy=overview_latency_is_legacy,
             debrief_adopted_sessions=debrief_adopted,
             debrief_adoption_rate=debrief_adoption_rate,
             debrief_chat_messages_total=debrief_msgs_total,
@@ -656,7 +735,13 @@ class KaratAdminAnalyticsService:
 
         # Batch fetch turn stats, AI-assist audit markers, telemetry, snapshot counts, eval tasks & parent UIDs
         turn_stats: dict[int, dict[str, Any]] = defaultdict(
-            lambda: {"count": 0, "latencies": [], "audit_rows": [], "telemetry_rows": []}
+            lambda: {
+                "count": 0,
+                "ttfa_latencies": [],
+                "legacy_latencies": [],
+                "audit_rows": [],
+                "telemetry_rows": [],
+            }
         )
         if session_ids:
             t_rows = (
@@ -674,8 +759,13 @@ class KaratAdminAnalyticsService:
             for sid, role, t_phase, t_elapsed, lat, meta in t_rows:
                 if role in ("interviewer", "candidate"):
                     turn_stats[sid]["count"] += 1
-                if role == "interviewer" and (lat or 0) > 0:
-                    turn_stats[sid]["latencies"].append(int(lat))
+                if role == "interviewer":
+                    eff_lat, is_leg, _ = _extract_interviewer_latency(lat, meta)
+                    if eff_lat > 0:
+                        if is_leg:
+                            turn_stats[sid]["legacy_latencies"].append(eff_lat)
+                        else:
+                            turn_stats[sid]["ttfa_latencies"].append(eff_lat)
                 if role in ("candidate", "system_event") and meta:
                     turn_stats[sid]["audit_rows"].append((role, meta))
                 if role == "telemetry_event" and meta:
@@ -848,10 +938,20 @@ class KaratAdminAnalyticsService:
                         "score_delta": round(float(ev.overall_score) - float(p_ev.overall_score), 1),
                     }
 
-        ai_lats = [int(t.latency_ms) for t in turns if t.role == "interviewer" and (t.latency_ms or 0) > 0]
+        detail_ttfa_lats: list[int] = []
+        detail_legacy_lats: list[int] = []
+        for t in turns:
+            if t.role == "interviewer":
+                eff_lat, is_leg, _ = _extract_interviewer_latency(t.latency_ms, t.meta_json)
+                if eff_lat > 0:
+                    if is_leg:
+                        detail_legacy_lats.append(eff_lat)
+                    else:
+                        detail_ttfa_lats.append(eff_lat)
         turn_stat = {
             "count": sum(1 for t in turns if t.role in ("interviewer", "candidate")),
-            "latencies": ai_lats,
+            "ttfa_latencies": detail_ttfa_lats,
+            "legacy_latencies": detail_legacy_lats,
         }
         code_run_count = sum(1 for sn in snapshots if sn.trigger_type in ("run", "submit"))
         ai_code_snap_count = sum(1 for sn in snapshots if sn.trigger_type == "ai_assist")
@@ -921,6 +1021,18 @@ class KaratAdminAnalyticsService:
         for idx, t in enumerate(turns):
             meta = t.meta_json if isinstance(t.meta_json, dict) else {}
             if t.role in ("interviewer", "candidate"):
+                eff_lat = t.latency_ms or 0
+                is_leg_lat = False
+                timing_detail: dict[str, Optional[int]] = {
+                    "first_text_ms": None,
+                    "first_audio_ms": None,
+                    "stt_ms": None,
+                    "total_stream_ms": None,
+                }
+                if t.role == "interviewer":
+                    eff_lat, is_leg_lat, timing_detail = _extract_interviewer_latency(
+                        t.latency_ms, meta
+                    )
                 audit_transcript.append(
                     KaratAdminTranscriptTurn(
                         seq=t.seq,
@@ -929,7 +1041,12 @@ class KaratAdminAnalyticsService:
                         text=t.text,
                         hint_level=t.hint_level,
                         elapsed_seconds=t.elapsed_seconds,
-                        latency_ms=t.latency_ms,
+                        latency_ms=eff_lat,
+                        latency_is_legacy=is_leg_lat,
+                        first_text_ms=timing_detail["first_text_ms"],
+                        first_audio_ms=timing_detail["first_audio_ms"],
+                        stt_ms=timing_detail["stt_ms"],
+                        total_stream_ms=timing_detail["total_stream_ms"],
                         token_count=t.token_count,
                         ctrl_action=(meta.get("ctrl") or {}).get("action")
                         if isinstance(meta.get("ctrl"), dict)
@@ -1223,9 +1340,13 @@ class KaratAdminAnalyticsService:
         parent_uid: Optional[str],
         now_utc: datetime,
     ) -> KaratAdminSessionItem:
-        lats = (turn_stat or {}).get("latencies") or []
-        avg_lat = int(sum(lats) / len(lats)) if lats else None
-        max_lat = max(lats) if lats else None
+        ttfa_lats = (turn_stat or {}).get("ttfa_latencies") or []
+        legacy_lats = (turn_stat or {}).get("legacy_latencies") or []
+        if not ttfa_lats and not legacy_lats and (turn_stat or {}).get("latencies"):
+            legacy_lats = list((turn_stat or {}).get("latencies") or [])
+        avg_lat, max_lat, lat_is_legacy, is_high_lat = _summarize_session_latencies(
+            ttfa_lats, legacy_lats
+        )
         stalled = _is_session_stalled(s, now_utc)
         eval_failed = bool(eval_task and eval_task.status == TaskStatus.FAILED)
         ai_total, ai_ans, ai_code = ai_assist_counts
@@ -1241,7 +1362,7 @@ class KaratAdminAnalyticsService:
             flags.append("疑似停滞")
         if eval_failed:
             flags.append("评估失败")
-        if avg_lat is not None and avg_lat >= HIGH_LATENCY_MS:
+        if is_high_lat:
             flags.append("高响应延迟")
         if (s.hint_count or 0) >= 3:
             flags.append("高Hint依赖")
@@ -1297,6 +1418,7 @@ class KaratAdminAnalyticsService:
             code_run_count=code_run_count,
             avg_latency_ms=avg_lat,
             max_latency_ms=max_lat,
+            latency_is_legacy=lat_is_legacy,
             duration_used_seconds=_compute_duration_used(s),
             karat_recommendation=ev.karat_recommendation if ev else None,
             overall_score=float(ev.overall_score) if ev else None,

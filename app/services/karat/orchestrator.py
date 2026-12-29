@@ -1060,7 +1060,9 @@ class KaratOrchestratorService:
 
             # 1. STT Stage (or direct fallback text)
             stt_tokens = 0
+            stt_ms = 0
             if audio_bytes:
+                t_stt_start = time.perf_counter()
                 try:
                     transcript, stt_tokens = await karat_stt_service.transcribe(
                         audio_bytes,
@@ -1076,6 +1078,7 @@ class KaratOrchestratorService:
                         {"message": f"Speech recognition failed: {exc}. You can retry or use text input."},
                     )
                     return
+                stt_ms = max(1, int((time.perf_counter() - t_stt_start) * 1000))
             else:
                 transcript = (fallback_text or "").strip()
 
@@ -1207,6 +1210,7 @@ class KaratOrchestratorService:
                 current_code=current_code,
                 last_run_summary=last_run_summary,
                 t_start=t_start,
+                stt_ms=stt_ms,
                 extra_tokens=stt_tokens,
                 client_ip=client_ip,
                 request_path=request_path,
@@ -1266,6 +1270,7 @@ class KaratOrchestratorService:
                 current_code=payload.code,
                 last_run_summary=run_summary,
                 t_start=t_start,
+                stt_ms=0,
                 extra_tokens=0,
                 client_ip=client_ip,
                 request_path=request_path,
@@ -1282,10 +1287,12 @@ class KaratOrchestratorService:
         current_code: str | None,
         last_run_summary: str | None,
         t_start: float,
+        stt_ms: int = 0,
         extra_tokens: int,
         client_ip: str,
         request_path: str,
     ) -> AsyncGenerator[str, None]:
+        t_ai_start = time.perf_counter()
         bp, part_meta = resolve_session_blueprint(session, qset)
         elapsed, remaining = _compute_elapsed_and_remaining(session)
 
@@ -1351,42 +1358,72 @@ class KaratOrchestratorService:
         sentence_seq = 0
         tts_tasks: list[tuple[int, str, asyncio.Task[bytes | None]]] = []
         llm_tokens = 0
+        first_text_ms: int | None = None
+        first_audio_ms: int | None = None
+        llm_iter = karat_llm_adapter.stream_chat(
+            model_key=session.interviewer_model_key,
+            system_prompt=get_interviewer_system_prompt(interview_lang, coding_style),
+            messages=messages,
+            temperature=0.35,
+        ).__aiter__()
+        llm_next_task: asyncio.Task[tuple[str, int]] | None = asyncio.create_task(
+            llm_iter.__anext__()
+        )
 
         try:
-            async for delta, tokens in karat_llm_adapter.stream_chat(
-                model_key=session.interviewer_model_key,
-                system_prompt=get_interviewer_system_prompt(interview_lang, coding_style),
-                messages=messages,
-                temperature=0.35,
-            ):
-                if tokens:
-                    llm_tokens = tokens
-                if not delta:
-                    continue
-                raw_full_text += delta
-                pending_buffer += delta
-                ready_sentences, pending_buffer = pop_ready_sentences(pending_buffer, flush=False)
-                for sentence in ready_sentences:
-                    clean_sentence = sanitize_for_speech(sentence)
-                    if not clean_sentence:
-                        continue
-                    idx = sentence_seq
-                    sentence_seq += 1
-                    yield _sse_frame("ai_text_delta", {"seq": idx, "text": clean_sentence})
-                    task = asyncio.create_task(
-                        karat_tts_service.synthesize(
-                            clean_sentence,
-                            accent=session.accent,
-                            speech_rate=session.speech_rate,
-                            interview_language=interview_lang,
-                        )
-                    )
-                    tts_tasks.append((idx, clean_sentence, task))
+            while llm_next_task is not None:
+                wait_set: set[asyncio.Task[Any]] = {llm_next_task}
+                if tts_tasks:
+                    wait_set.add(tts_tasks[0][2])
+                done_set, _ = await asyncio.wait(
+                    wait_set, return_when=asyncio.FIRST_COMPLETED
+                )
 
-                    # Flush any already-completed TTS tasks from the head in strict order
-                    while tts_tasks and tts_tasks[0][2].done():
-                        done_idx, done_text, done_task = tts_tasks.pop(0)
-                        yield self._build_audio_frame(done_idx, done_text, done_task.result())
+                # Immediately flush completed head TTS tasks without waiting for next LLM chunk
+                while tts_tasks and tts_tasks[0][2].done():
+                    done_idx, done_text, done_task = tts_tasks.pop(0)
+                    audio_bytes = await done_task
+                    if first_audio_ms is None:
+                        first_audio_ms = max(1, int((time.perf_counter() - t_ai_start) * 1000))
+                    yield self._build_audio_frame(done_idx, done_text, audio_bytes)
+
+                if llm_next_task in done_set:
+                    try:
+                        delta, tokens = llm_next_task.result()
+                    except StopAsyncIteration:
+                        llm_next_task = None
+                    else:
+                        llm_next_task = asyncio.create_task(llm_iter.__anext__())
+                        if tokens:
+                            llm_tokens = tokens
+                        if delta:
+                            raw_full_text += delta
+                            pending_buffer += delta
+                            ready_sentences, pending_buffer = pop_ready_sentences(
+                                pending_buffer, flush=False
+                            )
+                            for sentence in ready_sentences:
+                                clean_sentence = sanitize_for_speech(sentence)
+                                if not clean_sentence:
+                                    continue
+                                idx = sentence_seq
+                                sentence_seq += 1
+                                if first_text_ms is None:
+                                    first_text_ms = max(
+                                        1, int((time.perf_counter() - t_ai_start) * 1000)
+                                    )
+                                yield _sse_frame(
+                                    "ai_text_delta", {"seq": idx, "text": clean_sentence}
+                                )
+                                task = asyncio.create_task(
+                                    karat_tts_service.synthesize(
+                                        clean_sentence,
+                                        accent=session.accent,
+                                        speech_rate=session.speech_rate,
+                                        interview_language=interview_lang,
+                                    )
+                                )
+                                tts_tasks.append((idx, clean_sentence, task))
 
             # Flush remaining spoken sentence before [[CTRL:...]]
             spoken_final, ctrl = parse_control_footer(raw_full_text)
@@ -1397,6 +1434,8 @@ class KaratOrchestratorService:
                     continue
                 idx = sentence_seq
                 sentence_seq += 1
+                if first_text_ms is None:
+                    first_text_ms = max(1, int((time.perf_counter() - t_ai_start) * 1000))
                 yield _sse_frame("ai_text_delta", {"seq": idx, "text": clean_tail})
                 task = asyncio.create_task(
                     karat_tts_service.synthesize(
@@ -1411,14 +1450,21 @@ class KaratOrchestratorService:
             # Drain remaining in-flight TTS sentences in strict order
             for done_idx, done_text, done_task in tts_tasks:
                 audio_bytes = await done_task
+                if first_audio_ms is None:
+                    first_audio_ms = max(1, int((time.perf_counter() - t_ai_start) * 1000))
                 yield self._build_audio_frame(done_idx, done_text, audio_bytes)
+            tts_tasks.clear()
 
         except Exception as exc:
             logger.exception("Interviewer stream failed")
-            for _, _, t in tts_tasks:
-                t.cancel()
             yield _sse_frame("error", {"message": f"AI interviewer error: {exc}"})
             return
+        finally:
+            if llm_next_task is not None and not llm_next_task.done():
+                llm_next_task.cancel()
+            for _, _, t in tts_tasks:
+                if not t.done():
+                    t.cancel()
 
         # Apply state transitions & persist interviewer turn
         action = ctrl.get("action", "NONE")
@@ -1429,7 +1475,23 @@ class KaratOrchestratorService:
 
         turn_tokens = llm_tokens + extra_tokens
         session.total_tokens = (session.total_tokens or 0) + turn_tokens
-        latency_ms = int((time.perf_counter() - t_start) * 1000)
+        ai_total_ms = max(1, int((time.perf_counter() - t_ai_start) * 1000))
+        e2e_total_ms = max(1, int((time.perf_counter() - t_start) * 1000))
+        # Perceived AI first-response latency (TTFA -> TTFT -> AI stream total)
+        latency_ms = (
+            first_audio_ms
+            if first_audio_ms is not None
+            else (first_text_ms if first_text_ms is not None else ai_total_ms)
+        )
+        timing_meta = {
+            "metric": "ttfa",
+            "stt_ms": stt_ms,
+            "first_text_ms": first_text_ms,
+            "first_audio_ms": first_audio_ms,
+            "ai_total_ms": ai_total_ms,
+            "e2e_total_ms": e2e_total_ms,
+            "sentence_count": sentence_seq,
+        }
 
         ai_seq = await self._next_seq(db, session.id)
         ai_turn = KaratTranscriptTurn(
@@ -1442,7 +1504,7 @@ class KaratOrchestratorService:
             elapsed_seconds=elapsed,
             latency_ms=latency_ms,
             token_count=llm_tokens,
-            meta_json={"ctrl": ctrl},
+            meta_json={"ctrl": ctrl, "timing": timing_meta},
         )
         db.add(ai_turn)
         await db.commit()
@@ -1500,7 +1562,16 @@ class KaratOrchestratorService:
                 "unlocked_parts": unlocked_views,
             },
         )
-        yield _sse_frame("done", {"status": "ok", "latency_ms": latency_ms})
+        yield _sse_frame(
+            "done",
+            {
+                "status": "ok",
+                "latency_ms": latency_ms,
+                "first_text_ms": first_text_ms,
+                "first_audio_ms": first_audio_ms,
+                "ai_total_ms": ai_total_ms,
+            },
+        )
 
     @staticmethod
     def _build_audio_frame(seq: int, text: str, audio_bytes: bytes | None) -> str:

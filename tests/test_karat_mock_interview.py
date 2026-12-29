@@ -2147,6 +2147,104 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
         admin_revoked = await revoke_session_share(self.db, detail.session_uid, is_admin=True)
         self.assertFalse(admin_revoked.is_shared)
 
+    async def test_stream_candidate_turn_records_ttfa_first_response_not_full_turn_drain(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+
+        detail = await self.orchestrator.create_session(
+            self.db,
+            user_id=1,
+            payload=CreateKaratSessionPayload(
+                domain="backend",
+                level="mid",
+                template_type="coding_1",
+                interview_language="zh",
+                mode="practice",
+                language="python",
+            ),
+        )
+        await self.orchestrator.start_session(self.db, detail.session_uid, user_id=1)
+
+        @asynccontextmanager
+        async def fake_async_session():
+            yield self.db
+
+        async def fake_stt(*args, **kwargs):
+            await asyncio.sleep(0.08)
+            return ("我会使用消息队列异步解耦并加上重试与死信队列。", 18)
+
+        async def fake_stream_chat(*args, **kwargs):
+            # Sentence 1 (>= 8 CJK chars) arrives quickly (~30ms)
+            await asyncio.sleep(0.03)
+            yield ("回答得很清晰，你的异步解耦思路非常到位。", 0)
+            # Sentence 2 & 3 take longer (~160ms total), while Sentence 1 TTS finishes at ~60ms
+            await asyncio.sleep(0.08)
+            yield ("如果消费者处理幂等性没做好会出现什么风险？", 0)
+            await asyncio.sleep(0.08)
+            yield ('请结合业务主键说说你的方案。[[CTRL:{"action":"NONE","hint_level":0}]]', 95)
+
+        tts_call_idx = 0
+
+        async def fake_tts(text: str, **kwargs):
+            nonlocal tts_call_idx
+            tts_call_idx += 1
+            if tts_call_idx == 1:
+                await asyncio.sleep(0.03)
+            else:
+                await asyncio.sleep(0.12)
+            return b"FAKE_MP3_BYTES"
+
+        events: list[str] = []
+        with (
+            patch("app.services.karat.orchestrator.db_client.async_session", fake_async_session),
+            patch("app.services.karat.orchestrator.karat_stt_service.transcribe", side_effect=fake_stt),
+            patch("app.services.karat.orchestrator.karat_llm_adapter.stream_chat", side_effect=fake_stream_chat),
+            patch("app.services.karat.orchestrator.karat_tts_service.synthesize", side_effect=fake_tts),
+            patch("app.services.karat.orchestrator.token_record_service.record_token_usage", new=AsyncMock()),
+        ):
+            async for frame in self.orchestrator.stream_candidate_turn(
+                session_uid=detail.session_uid,
+                user_id=1,
+                audio_bytes=b"FAKE_WEBM_AUDIO",
+                audio_mime="audio/webm",
+                audio_filename="speech.webm",
+                fallback_text=None,
+                current_code=None,
+                language="python",
+                part_number=1,
+                last_run_summary=None,
+                client_ip="127.0.0.1",
+                request_path="/api_v1/karat/sessions/turn",
+            ):
+                for line in frame.splitlines():
+                    if line.startswith("event: "):
+                        events.append(line.split("event: ", 1)[1])
+
+        # Verify first audio chunk flushed early during streaming (before subsequent sentences finished!)
+        first_audio_pos = events.index("ai_audio_chunk")
+        last_text_pos = len(events) - 1 - events[::-1].index("ai_text_delta")
+        self.assertLess(first_audio_pos, last_text_pos)
+
+        s_row = self.session.scalars(
+            select(KaratSession).where(KaratSession.session_uid == detail.session_uid)
+        ).first()
+        ai_turn = self.session.scalars(
+            select(KaratTranscriptTurn)
+            .where(
+                KaratTranscriptTurn.session_id == s_row.id,
+                KaratTranscriptTurn.role == "interviewer",
+            )
+            .order_by(KaratTranscriptTurn.seq.desc())
+        ).first()
+        self.assertIsNotNone(ai_turn)
+        timing = (ai_turn.meta_json or {}).get("timing") or {}
+        self.assertEqual(timing.get("metric"), "ttfa")
+        self.assertGreaterEqual(timing["stt_ms"], 60)
+        self.assertEqual(ai_turn.latency_ms, timing["first_audio_ms"])
+        # Perceived TTFA latency must exclude STT and be strictly smaller than full multi-sentence drain!
+        self.assertLess(ai_turn.latency_ms, timing["ai_total_ms"])
+        self.assertLess(ai_turn.latency_ms + timing["stt_ms"], timing["e2e_total_ms"] + 25)
+
 
 if __name__ == "__main__":
     unittest.main()

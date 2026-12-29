@@ -79,6 +79,7 @@ class KaratAdminOverviewResponse(BaseModel):
     redo_avg_delta: Optional[float] = None
     avg_latency_ms: Optional[int] = None
     p95_latency_ms: Optional[int] = None
+    latency_is_legacy: bool = False
     debrief_adopted_sessions: int = 0
     debrief_adoption_rate: float = 0.0
     debrief_chat_messages_total: int = 0
@@ -141,6 +142,7 @@ class KaratAdminSessionItem(BaseModel):
     code_run_count: int
     avg_latency_ms: Optional[int] = None
     max_latency_ms: Optional[int] = None
+    latency_is_legacy: bool = False
     duration_used_seconds: int = 0
     karat_recommendation: Optional[str] = None
     overall_score: Optional[float] = None
@@ -174,6 +176,11 @@ class KaratAdminTranscriptTurn(BaseModel):
     hint_level: int = 0
     elapsed_seconds: int = 0
     latency_ms: int = 0
+    latency_is_legacy: bool = False
+    first_text_ms: Optional[int] = None
+    first_audio_ms: Optional[int] = None
+    stt_ms: Optional[int] = None
+    total_stream_ms: Optional[int] = None
     token_count: int = 0
     ctrl_action: Optional[str] = None
     ai_assisted: bool = False

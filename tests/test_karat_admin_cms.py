@@ -190,22 +190,55 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         self.sync_db.add_all([s2, s3])
         self.sync_db.flush()
 
-        # Turns & latencies
+        # Turns & latencies (new TTFA first-response caliber)
         self.sync_db.add_all([
             KaratTranscriptTurn(
                 session_id=s1.id, seq=1, role="interviewer", phase="DISCUSSION",
                 text="Q1?", latency_ms=1800, token_count=200,
-                meta_json={"ctrl": {"action": "ENTER_CODING", "hint_level": 0}},
+                meta_json={
+                    "ctrl": {"action": "ENTER_CODING", "hint_level": 0},
+                    "timing": {
+                        "metric": "ttfa",
+                        "stt_ms": 950,
+                        "first_text_ms": 1100,
+                        "first_audio_ms": 1800,
+                        "ai_total_ms": 5400,
+                        "e2e_total_ms": 6350,
+                        "sentence_count": 3,
+                    },
+                },
             ),
             KaratTranscriptTurn(
                 session_id=s2.id, seq=1, role="interviewer", phase="CODING_P1",
-                text="Good complexity!", latency_ms=2200, token_count=250,
-                meta_json={"ctrl": {"action": "UNLOCK_NEXT_PART", "hint_level": 0}},
+                text="Good trade-off analysis!", latency_ms=2200, token_count=250,
+                meta_json={
+                    "ctrl": {"action": "UNLOCK_NEXT_PART", "hint_level": 0},
+                    "timing": {
+                        "metric": "ttfa",
+                        "stt_ms": 1100,
+                        "first_text_ms": 1350,
+                        "first_audio_ms": 2200,
+                        "ai_total_ms": 6100,
+                        "e2e_total_ms": 7200,
+                        "sentence_count": 3,
+                    },
+                },
             ),
             KaratTranscriptTurn(
                 session_id=s3.id, seq=1, role="interviewer", phase="CODING_P1",
                 text="Slow reply", latency_ms=6200, token_count=180,
-                meta_json={"ctrl": {"action": "NONE", "hint_level": 0}},
+                meta_json={
+                    "ctrl": {"action": "NONE", "hint_level": 0},
+                    "timing": {
+                        "metric": "ttfa",
+                        "stt_ms": 800,
+                        "first_text_ms": 4800,
+                        "first_audio_ms": 6200,
+                        "ai_total_ms": 8900,
+                        "e2e_total_ms": 9700,
+                        "sentence_count": 2,
+                    },
+                },
             ),
         ])
 
@@ -454,6 +487,85 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             sorted(s.session_uid for s in first_only.items), ["sess-001", "sess-003"]
         )
+
+    async def test_legacy_full_turn_latency_does_not_false_alert_or_pollute_ttfa(self):
+        now = datetime.now(timezone.utc)
+        q_be = next(q for q in self.qsets if q.domain == "backend")
+        legacy_s = KaratSession(
+            session_uid="sess-legacy-6800",
+            user_id=101,
+            question_set_id=q_be.id,
+            domain="backend",
+            level="mid",
+            template_type="coding_1",
+            interview_language="zh",
+            mode="practice",
+            accent="us",
+            speech_rate="normal",
+            language="python",
+            interviewer_model_key="gpt-6.1-terra",
+            evaluator_model_key="gpt-6.2-sol",
+            phase=KaratPhase.COMPLETED.value,
+            unlocked_part=1,
+            duration_seconds=2700,
+            started_at=now - timedelta(hours=5),
+            ended_at=now - timedelta(hours=4, minutes=30),
+            hint_count=0,
+            total_tokens=2000,
+            latest_code_by_part={"1": "def solve(): return 1"},
+        )
+        self.sync_db.add(legacy_s)
+        self.sync_db.flush()
+        # Legacy pre-fix turn: meta_json lacks "timing", latency_ms=6800 was full multi-sentence + STT duration
+        self.sync_db.add_all([
+            KaratTranscriptTurn(
+                session_id=legacy_s.id,
+                seq=1,
+                role="interviewer",
+                phase="DISCUSSION",
+                text="你好，欢迎参加面试。我们先聊三道技术问答。第一道题是关于缓存一致性。",
+                latency_ms=6800,
+                token_count=210,
+                meta_json={"ctrl": {"action": "NONE", "hint_level": 0}},
+            ),
+            KaratCodeSnapshot(
+                session_id=legacy_s.id,
+                part_number=1,
+                language="python",
+                trigger_type="submit",
+                code="def solve(): return 1",
+                passed_tests=2,
+                total_tests=2,
+                runtime_ms=50,
+            ),
+        ])
+        self.sync_db.commit()
+
+        # 1. Legacy 6800ms session is labeled legacy and MUST NOT get false "高响应延迟" flag
+        detail = await karat_admin_analytics_service.get_session_detail(
+            self.db, "sess-legacy-6800"
+        )
+        self.assertTrue(detail.session.latency_is_legacy)
+        self.assertEqual(detail.session.avg_latency_ms, 6800)
+        self.assertNotIn("高响应延迟", detail.session.friction_flags)
+        self.assertTrue(detail.transcript[0].latency_is_legacy)
+
+        # 2. Overview avg_latency_ms uses pure TTFA turns ((1800+2200+6200)/3 = 3400), not polluted by 6800
+        ov = await karat_admin_analytics_service.get_overview(self.db, days=30)
+        self.assertFalse(ov.latency_is_legacy)
+        self.assertEqual(ov.avg_latency_ms, 3400)
+        self.assertEqual(ov.high_latency_sessions, 1)
+
+        # 3. New TTFA turn detail exposes granular timing breakdown
+        s1_detail = await karat_admin_analytics_service.get_session_detail(self.db, "sess-001")
+        self.assertFalse(s1_detail.session.latency_is_legacy)
+        t0 = s1_detail.transcript[0]
+        self.assertFalse(t0.latency_is_legacy)
+        self.assertEqual(t0.latency_ms, 1800)
+        self.assertEqual(t0.first_text_ms, 1100)
+        self.assertEqual(t0.first_audio_ms, 1800)
+        self.assertEqual(t0.stt_ms, 950)
+        self.assertEqual(t0.total_stream_ms, 5400)
 
 
 if __name__ == "__main__":
