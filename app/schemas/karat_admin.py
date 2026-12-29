@@ -1,4 +1,4 @@
-"""Pydantic schemas for Superadmin CMS Karat Mock Interview Analytics & Session Inspector."""
+"""Pydantic schemas for CMS Karat analytics and session inspection."""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -6,6 +6,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 from app.schemas.admin import PaginationMeta
+from app.schemas.karat import KaratSpmOption, KaratUserProfileData
 
 
 class KaratFunnelStep(BaseModel):
@@ -38,10 +39,20 @@ class KaratDailyPoint(BaseModel):
     avg_score: Optional[float] = None
 
 
-class KaratTopLearnerItem(BaseModel):
+class KaratAdminLearnerIdentity(BaseModel):
     user_id: int
     username: str
     email: str
+    real_name: Optional[str] = None
+    phone: Optional[str] = None
+    employee_id: Optional[str] = None
+    department_id: Optional[int] = None
+    department_name: Optional[str] = None
+    spm_user_id: Optional[int] = None
+    spm_display_name: Optional[str] = None
+
+
+class KaratTopLearnerItem(KaratAdminLearnerIdentity):
     total_sessions: int
     completed_sessions: int
     best_score: Optional[float] = None
@@ -53,9 +64,8 @@ class KaratTopLearnerItem(BaseModel):
     last_active_at: Optional[datetime] = None
 
 
-class KaratRecentCoachQuestionItem(BaseModel):
+class KaratRecentCoachQuestionItem(KaratAdminLearnerIdentity):
     session_uid: str
-    username: str
     domain: str
     question_title: str
     question: str
@@ -107,11 +117,8 @@ class KaratAdminOverviewResponse(BaseModel):
     recent_coach_questions: list[KaratRecentCoachQuestionItem] = Field(default_factory=list)
 
 
-class KaratAdminSessionItem(BaseModel):
+class KaratAdminSessionItem(KaratAdminLearnerIdentity):
     session_uid: str
-    user_id: int
-    username: str
-    email: str
     question_set_id: int
     question_title: str
     domain: str
@@ -242,6 +249,10 @@ class KaratAdminResetItem(BaseModel):
     user_id: int
     username: str
     email: str
+    real_name: Optional[str] = None
+    employee_id: Optional[str] = None
+    department_name: Optional[str] = None
+    spm_display_name: Optional[str] = None
     quota_date: date
     sessions_today: int
     status: Literal["pending", "approved", "rejected", "expired"]
@@ -324,3 +335,51 @@ class KaratMaintenanceResponse(BaseModel):
     models: list[dict[str, str]]
     default_model: str
     task: KaratMaintenanceTask | None = None
+
+
+class KaratAdminDepartmentItem(BaseModel):
+    id: int
+    name: str
+    description: Optional[str] = None
+    sort_order: int = 0
+    is_active: bool = True
+    member_count: int = 0
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class KaratAdminDepartmentCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    description: Optional[str] = Field(None, max_length=255)
+    sort_order: int = Field(0, ge=-2_147_483_648, le=2_147_483_647)
+    is_active: bool = True
+
+
+class KaratAdminDepartmentUpdateRequest(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=120)
+    description: Optional[str] = Field(None, max_length=255)
+    sort_order: Optional[int] = Field(None, ge=-2_147_483_648, le=2_147_483_647)
+    is_active: Optional[bool] = None
+
+
+class KaratAdminSpmFilterOption(BaseModel):
+    user_id: int
+    display_name: str
+    username: str
+    real_name: Optional[str] = None
+    employee_id: Optional[str] = None
+    department_name: Optional[str] = None
+    subordinate_count: int = 0
+    is_karat_admin: bool = True
+
+
+class KaratAdminFilterOptionsResponse(BaseModel):
+    current_admin: KaratUserProfileData
+    spms: list[KaratAdminSpmFilterOption] = Field(default_factory=list)
+    departments: list[KaratAdminDepartmentItem] = Field(default_factory=list)
+
+
+class KaratAdminProfileModalResponse(BaseModel):
+    profile: KaratUserProfileData
+    departments: list[KaratAdminDepartmentItem] = Field(default_factory=list)
+    spms: list[KaratSpmOption] = Field(default_factory=list)

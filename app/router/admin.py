@@ -1,7 +1,8 @@
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.db import get_db
@@ -28,9 +29,16 @@ from app.schemas.admin import (
 from app.schemas.karat import (
     KaratEvaluationReport,
     KaratShareStatusResponse,
+    KaratUserProfileData,
+    KaratUserProfileUpdatePayload,
 )
 from app.schemas.karat_admin import (
+    KaratAdminDepartmentCreateRequest,
+    KaratAdminDepartmentItem,
+    KaratAdminDepartmentUpdateRequest,
+    KaratAdminFilterOptionsResponse,
     KaratAdminOverviewResponse,
+    KaratAdminProfileModalResponse,
     KaratAdminQuestionSetItem,
     KaratAdminQuestionSetUpdateRequest,
     KaratAdminResetDecision,
@@ -43,6 +51,15 @@ from app.schemas.karat_admin import (
 from app.schemas.response import APIResponse
 from app.services.admin import admin_service
 from app.services.karat.admin_analytics import karat_admin_analytics_service
+from app.services.karat.profile_service import (
+    create_department,
+    delete_department,
+    get_admin_filter_options,
+    get_admin_profile_modal_data,
+    list_departments,
+    update_department,
+    upsert_karat_user_profile,
+)
 from app.services.karat.session_quota import list_quota_resets, review_quota_reset
 from app.services.karat.question_maintenance import (
     background_maintenance, maintenance_status, start_maintenance,
@@ -60,8 +77,17 @@ from app.services.fxcm_market_sync import (
 
 
 superuser_router = APIRouter(dependencies=[Depends(verify_superuser)])
-# Only explicitly selected insight endpoints can use this less privileged router.
+# Department administration and all non-Karat operations remain superuser-only.
 karat_insights_router = APIRouter(dependencies=[Depends(verify_karat_admin)])
+
+KaratPathId = Annotated[int, Path(gt=0, le=2_147_483_647)]
+KaratFilterId = Annotated[int, Field(gt=0, le=2_147_483_647)]
+SpmFilter = Literal["all", "mine", "unassigned"] | KaratFilterId
+DepartmentFilter = Literal["all", "none", "unassigned"] | KaratFilterId
+
+
+def _karat_spm_scope(user: User, spm_filter: SpmFilter | None) -> str:
+    return str(spm_filter) if spm_filter is not None else ("all" if user.is_superuser else "mine")
 
 
 @superuser_router.get(
@@ -411,9 +437,18 @@ async def get_admin_karat_overview(
     days: Optional[int] = Query(
         None, ge=1, le=365, description="统计时间窗口（天），不传为全部历史"
     ),
+    spm_filter: SpmFilter | None = Query(None),
+    department_filter: DepartmentFilter = Query("all"),
+    current_user: User = Depends(verify_karat_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    data = await karat_admin_analytics_service.get_overview(db=db, days=days)
+    data = await karat_admin_analytics_service.get_overview(
+        db=db,
+        days=days,
+        spm_filter=_karat_spm_scope(current_user, spm_filter),
+        department_filter=str(department_filter),
+        current_user_id=current_user.id,
+    )
     return APIResponse(data=data)
 
 
@@ -434,6 +469,8 @@ async def list_admin_karat_sessions(
     anomaly_only: bool = Query(False),
     is_redo: Optional[bool] = Query(None),
     days: Optional[int] = Query(None, ge=1, le=365),
+    spm_filter: SpmFilter | None = Query(None),
+    department_filter: DepartmentFilter = Query("all"),
     sort_by: Optional[
         Literal[
             "created_at",
@@ -448,6 +485,7 @@ async def list_admin_karat_sessions(
         ]
     ] = Query(None),
     sort_order: Literal["asc", "desc"] = Query("desc"),
+    current_user: User = Depends(verify_karat_admin),
     db: AsyncSession = Depends(get_db),
 ):
     data = await karat_admin_analytics_service.list_sessions(
@@ -463,6 +501,9 @@ async def list_admin_karat_sessions(
         anomaly_only=anomaly_only,
         is_redo=is_redo,
         days=days,
+        spm_filter=_karat_spm_scope(current_user, spm_filter),
+        department_filter=str(department_filter),
+        current_user_id=current_user.id,
         sort_by=sort_by,
         sort_order=sort_order,
     )
@@ -487,7 +528,7 @@ async def get_admin_karat_session_detail(
         return APIResponse(code=404, message=str(exc))
 
 
-@superuser_router.get(
+@karat_insights_router.get(
     "/karat/quota-reset-requests", response_model=APIResponse[KaratAdminResetList],
     summary="查看 Karat 当日开考额度重置申请与审批记录",
 )
@@ -500,13 +541,13 @@ async def list_karat_quota_resets(
     return APIResponse(data=await list_quota_resets(db, status, page, page_size))
 
 
-@superuser_router.patch(
+@karat_insights_router.patch(
     "/karat/quota-reset-requests/{request_id}", response_model=APIResponse,
     summary="同意或拒绝 Karat 当日开考额度重置申请",
 )
 async def review_karat_quota_reset(
     request_id: int, payload: KaratAdminResetDecision,
-    db: AsyncSession = Depends(get_db), user: User = Depends(verify_superuser),
+    db: AsyncSession = Depends(get_db), user: User = Depends(verify_karat_admin),
 ):
     try:
         await review_quota_reset(db, request_id, user.id, payload.decision)
@@ -531,7 +572,7 @@ async def list_admin_karat_question_sets(
     return APIResponse(data=data)
 
 
-@superuser_router.get(
+@karat_insights_router.get(
     "/karat/question-sets/maintenance",
     response_model=APIResponse[KaratMaintenanceResponse],
     summary="查看 AI 题库检查或修复进度及可用模型",
@@ -540,14 +581,14 @@ async def get_karat_maintenance(db: AsyncSession = Depends(get_db)):
     return APIResponse(data=await maintenance_status(db))
 
 
-@superuser_router.post(
+@karat_insights_router.post(
     "/karat/question-sets/maintenance",
     response_model=APIResponse[KaratMaintenanceResponse],
     summary="检查 AI 题库或修复选中的问题题组",
 )
 async def run_karat_maintenance(
     payload: KaratMaintenanceRequest, request: Request, background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db), user: User = Depends(verify_superuser),
+    db: AsyncSession = Depends(get_db), user: User = Depends(verify_karat_admin),
 ):
     try:
         data = await start_maintenance(db, user.id, payload)
@@ -559,7 +600,7 @@ async def run_karat_maintenance(
     return APIResponse(data=data)
 
 
-@superuser_router.patch(
+@karat_insights_router.patch(
     "/karat/question-sets/{question_set_id}",
     response_model=APIResponse[KaratAdminQuestionSetItem],
     summary="启用或禁用 Karat 题组",
@@ -618,10 +659,10 @@ async def enable_admin_karat_session_share(
         return APIResponse(code=400, message=str(exc))
 
 
-@superuser_router.delete(
+@karat_insights_router.delete(
     "/karat/sessions/{session_uid}/share",
     response_model=APIResponse[KaratShareStatusResponse],
-    summary="超管关闭并吊销指定 Karat 场次的只读分享链接",
+    summary="关闭并吊销指定 Karat 场次的只读分享链接",
 )
 async def revoke_admin_karat_session_share(
     session_uid: str,
@@ -631,6 +672,130 @@ async def revoke_admin_karat_session_share(
         data = await revoke_session_share(db, session_uid, is_admin=True)
         return APIResponse(message="已关闭分享链接", data=data)
     except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+
+
+@karat_insights_router.get(
+    "/karat/filter-options",
+    response_model=APIResponse[KaratAdminFilterOptionsResponse],
+    summary="获取 Karat 洞察页 SPM 与部门筛选项以及当前管理员档案",
+)
+async def get_admin_karat_filter_options(
+    current_user: User = Depends(verify_karat_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await get_admin_filter_options(db, current_user)
+    return APIResponse(data=data)
+
+
+@karat_insights_router.get(
+    "/karat/users/{target_user_id}/profile",
+    response_model=APIResponse[KaratAdminProfileModalResponse],
+    summary="获取指定用户的 Karat 考生/SPM 档案及可选部门/上级列表",
+)
+async def get_admin_karat_user_profile(
+    target_user_id: KaratPathId,
+    current_user: User = Depends(verify_karat_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await get_admin_profile_modal_data(db, target_user_id, admin_user_id=current_user.id)
+        return APIResponse(data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+
+
+@karat_insights_router.put(
+    "/karat/users/{target_user_id}/profile",
+    response_model=APIResponse[KaratUserProfileData],
+    summary="代为补录或更新 Karat 考生档案与 SPM 归属，省略字段保留原值，传 null 清空字段",
+)
+async def update_admin_karat_user_profile(
+    target_user_id: KaratPathId,
+    payload: KaratUserProfileUpdatePayload,
+    current_user: User = Depends(verify_karat_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await upsert_karat_user_profile(
+            db,
+            target_user_id,
+            payload,
+            admin_user_id=current_user.id,
+        )
+        return APIResponse(message="考生档案已更新", data=data)
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=400, message=str(exc))
+    except LookupError as exc:
+        await db.rollback()
+        return APIResponse(code=404, message=str(exc))
+
+
+@superuser_router.get(
+    "/karat/departments",
+    response_model=APIResponse[list[KaratAdminDepartmentItem]],
+    summary="获取 Karat 部门/公司列表",
+)
+async def list_admin_karat_departments(
+    db: AsyncSession = Depends(get_db),
+):
+    data = await list_departments(db, include_inactive=True)
+    return APIResponse(data=data)
+
+
+@superuser_router.post(
+    "/karat/departments",
+    response_model=APIResponse[KaratAdminDepartmentItem],
+    summary="超管创建 Karat 部门/公司",
+)
+async def create_admin_karat_department(
+    payload: KaratAdminDepartmentCreateRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await create_department(db, payload)
+        return APIResponse(message="部门已创建", data=data)
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=400, message=str(exc))
+
+
+@superuser_router.patch(
+    "/karat/departments/{dept_id}",
+    response_model=APIResponse[KaratAdminDepartmentItem],
+    summary="超管更新 Karat 部门/公司",
+)
+async def update_admin_karat_department(
+    dept_id: KaratPathId,
+    payload: KaratAdminDepartmentUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await update_department(db, dept_id, payload)
+        return APIResponse(message="部门已更新", data=data)
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=400, message=str(exc))
+    except LookupError as exc:
+        await db.rollback()
+        return APIResponse(code=404, message=str(exc))
+
+
+@superuser_router.delete(
+    "/karat/departments/{dept_id}",
+    response_model=APIResponse,
+    summary="超管删除 Karat 部门/公司",
+)
+async def delete_admin_karat_department(
+    dept_id: KaratPathId,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await delete_department(db, dept_id)
+        return APIResponse(message="部门已删除", data=data)
+    except LookupError as exc:
+        await db.rollback()
         return APIResponse(code=404, message=str(exc))
 
 

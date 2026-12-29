@@ -13,6 +13,7 @@ from app.models.karat import KaratQuotaResetRequest, KaratSession
 from app.models.user import User
 from app.schemas.karat import KaratDailySessionQuota, KaratResetNotification, KaratResetRequestSummary
 from app.schemas.karat_admin import KaratAdminResetItem, KaratAdminResetList
+from app.services.karat.profile_service import EnrichedProfileSummary, build_enriched_profile_map
 from app.utils.alert_utils import send_email_alert
 
 
@@ -231,8 +232,21 @@ async def list_quota_resets(
         .where(match)
         .order_by(req.id.asc() if status == "pending" else req.id.desc())
         .offset((page - 1) * page_size).limit(page_size)
-    )).mappings()
+    )).mappings().all()
+    profiles = await build_enriched_profile_map(db, (row["user_id"] for row in rows))
+    items: list[KaratAdminResetItem] = []
+    for row in rows:
+        profile = profiles.get(row["user_id"]) or EnrichedProfileSummary()
+        items.append(
+            KaratAdminResetItem(
+                **row,
+                real_name=profile.real_name,
+                employee_id=profile.employee_id,
+                department_name=profile.department_name,
+                spm_display_name=profile.spm_display_name,
+            )
+        )
     return KaratAdminResetList(
-        items=[KaratAdminResetItem.model_validate(row) for row in rows],
+        items=items,
         pending_count=pending_count, total=total, page=page, page_size=page_size,
     )

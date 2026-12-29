@@ -528,3 +528,51 @@ class KaratAdminAutopilotResponse(BaseModel):
     code: Optional[str] = None
     explanation: str = ""
     tokens_used: int = 0
+
+
+# ============================================================
+# Karat Candidate & SPM Optional Profile Schemas
+# ============================================================
+
+
+class KaratDepartmentOption(BaseModel):
+    id: int
+    name: str
+
+
+class KaratSpmOption(BaseModel):
+    user_id: int
+    display_name: str
+    username: str
+    real_name: Optional[str] = None
+    employee_id: Optional[str] = None
+    department_name: Optional[str] = None
+
+
+class KaratUserProfileData(BaseModel):
+    user_id: int
+    username: str
+    email: str
+    is_karat_admin: bool = False
+    is_superuser: bool = False
+    real_name: Optional[str] = None
+    phone: Optional[str] = None
+    employee_id: Optional[str] = None
+    department_id: Optional[int] = None
+    department_name: Optional[str] = None
+    spm_user_id: Optional[int] = None
+    spm_display_name: Optional[str] = None
+
+
+class KaratUserProfileUpdatePayload(BaseModel):
+    real_name: Optional[str] = Field(None, max_length=100)
+    phone: Optional[str] = Field(None, max_length=30)
+    employee_id: Optional[str] = Field(None, max_length=64)
+    department_id: Optional[int] = Field(None, gt=0, le=2_147_483_647)
+    spm_user_id: Optional[int] = Field(None, gt=0, le=2_147_483_647)
+
+
+class KaratProfileOverviewResponse(BaseModel):
+    profile: KaratUserProfileData
+    departments: list[KaratDepartmentOption] = Field(default_factory=list)
+    spms: list[KaratSpmOption] = Field(default_factory=list)

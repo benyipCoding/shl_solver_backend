@@ -43,7 +43,7 @@ async def verify_superuser(user=Depends(verify_user)):
 
 
 async def verify_karat_admin(user=Depends(verify_user)):
-    """Access Karat insights and create read-only report links."""
+    """Manage Karat insights, including candidate profiles, reports, quota and questions."""
     if not (user.is_superuser or getattr(user, "is_karat_admin", False)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

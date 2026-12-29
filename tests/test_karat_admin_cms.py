@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import unittest
+from unittest.mock import patch
 
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
@@ -14,16 +15,20 @@ from app.depends.jwt_guard import verify_karat_admin, verify_superuser
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import (
     KaratCodeSnapshot,
+    KaratDepartment,
     KaratEvaluation,
     KaratPhase,
     KaratQuestionSet,
+    KaratQuotaResetRequest,
     KaratSession,
     KaratTranscriptTurn,
+    KaratUserProfile,
 )
 from app.models.token_record import TokenRecord
 from app.models.user import User, UserCredit, UserCreditLog
 from app.router import admin, karat, user
 from app.services.karat.admin_analytics import karat_admin_analytics_service
+from app.services.karat.session_quota import DAY_ZONE
 from app.services.karat.seed_questions import ensure_seed_question_sets
 
 
@@ -33,6 +38,12 @@ class AsyncSessionAdapter:
 
     def add(self, obj):
         self._s.add(obj)
+
+    def get_bind(self):
+        return self._s.get_bind()
+
+    async def rollback(self):
+        self._s.rollback()
 
     async def execute(self, stmt):
         return self._s.execute(stmt)
@@ -61,7 +72,16 @@ class KaratAdminRouteTest(unittest.TestCase):
             ("GET", "/admin/karat/sessions/{session_uid}"),
             ("GET", "/admin/karat/sessions/{session_uid}/report"),
             ("GET", "/admin/karat/question-sets"),
+            ("GET", "/admin/karat/question-sets/maintenance"),
+            ("POST", "/admin/karat/question-sets/maintenance"),
+            ("PATCH", "/admin/karat/question-sets/{question_set_id}"),
+            ("GET", "/admin/karat/quota-reset-requests"),
+            ("PATCH", "/admin/karat/quota-reset-requests/{request_id}"),
             ("POST", "/admin/karat/sessions/{session_uid}/share"),
+            ("DELETE", "/admin/karat/sessions/{session_uid}/share"),
+            ("GET", "/admin/karat/filter-options"),
+            ("GET", "/admin/karat/users/{target_user_id}/profile"),
+            ("PUT", "/admin/karat/users/{target_user_id}/profile"),
         }
         for route in admin.router.routes:
             for method in route.methods:
@@ -75,6 +95,9 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         self.engine = create_engine("sqlite://", future=True)
         for tbl in (
             User.__table__,
+            KaratDepartment.__table__,
+            KaratUserProfile.__table__,
+            KaratQuotaResetRequest.__table__,
             AITask.__table__,
             KaratQuestionSet.__table__,
             KaratSession.__table__,
@@ -304,7 +327,7 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         self.sync_db.close()
         self.engine.dispose()
 
-    async def test_karat_role_grant_read_share_and_revocation(self):
+    def _api_client(self):
         for table in (UserCredit.__table__, UserCreditLog.__table__, TokenRecord.__table__):
             table.create(self.engine)
         self.sync_db.add_all([
@@ -330,6 +353,10 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         app.dependency_overrides[get_db] = database
         client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
         self.addAsyncCleanup(client.aclose)
+        return client
+
+    async def test_karat_role_grant_manage_share_and_revocation(self):
+        client = self._api_client()
         superuser = {"x-test-user": "103"}
         manager = {"x-test-user": "104"}
         overview = "/admin/karat/overview"
@@ -363,17 +390,41 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         again = (await client.post(share, headers=manager)).json()["data"]
         self.assertEqual(again["share_token"], link["share_token"])
         self.assertEqual((await client.get(link["share_path"])).json()["code"], 200)
+        self.assertFalse((await client.delete(share, headers=manager)).json()["data"]["is_shared"])
+        self.assertEqual((await client.get(link["share_path"])).json()["code"], 404)
+        self.assertTrue((await client.post(share, headers=manager)).json()["data"]["is_shared"])
+
+        maintenance = "/admin/karat/question-sets/maintenance"
+        self.assertEqual((await client.get(maintenance, headers=manager)).json()["code"], 200)
+        with patch.object(admin, "background_maintenance") as job:
+            scan = await client.post(maintenance, json={"action": "scan"}, headers=manager)
+            self.assertEqual(scan.json()["code"], 200)
+            job.assert_awaited_once()
+        changed = await client.patch(
+            f"/admin/karat/question-sets/{self.qsets[0].id}",
+            json={"verification_status": "disabled"}, headers=manager,
+        )
+        self.assertEqual(changed.json()["data"]["verification_status"], "disabled")
+        self.sync_db.add(KaratQuotaResetRequest(
+            user_id=101, quota_date=datetime.now(DAY_ZONE).date(), sessions_today=5,
+        ))
+        self.sync_db.commit()
+        resets = "/admin/karat/quota-reset-requests"
+        pending = (await client.get(resets, headers=manager)).json()["data"]["items"]
+        review = await client.patch(
+            f"{resets}/{pending[0]['id']}", json={"decision": "rejected"}, headers=manager,
+        )
+        self.assertEqual(review.json()["data"]["status"], "rejected")
+        self.assertEqual(self.sync_db.get(KaratQuotaResetRequest, pending[0]["id"]).reviewed_by, 104)
         for method, path, body in (
-            ("DELETE", share, None),
             ("GET", "/admin/users", None),
             ("PATCH", target, {"is_superuser": True}),
             ("PATCH", "/admin/users/101", grant),
             ("GET", "/admin/wallets", None),
-            ("GET", "/admin/karat/question-sets/maintenance", None),
-            ("POST", "/admin/karat/question-sets/maintenance", {"action": "scan"}),
-            ("PATCH", "/admin/karat/question-sets/1", {"verification_status": "disabled"}),
-            ("GET", "/admin/karat/quota-reset-requests", None),
-            ("PATCH", "/admin/karat/quota-reset-requests/1", {"decision": "approved"}),
+            ("GET", "/admin/karat/departments", None),
+            ("POST", "/admin/karat/departments", {"name": "公司 A"}),
+            ("PATCH", "/admin/karat/departments/1", {"is_active": False}),
+            ("DELETE", "/admin/karat/departments/1", None),
         ):
             with self.subTest(method=method, path=path):
                 response = await client.request(method, path, json=body, headers=manager)
@@ -389,6 +440,69 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get(overview, headers=manager)).status_code, 403)
             self.assertEqual((await client.post(share, headers=manager)).status_code, 403)
         self.assertFalse((await client.get("/user/me", headers=manager)).json()["data"]["is_karat_admin"])
+
+    async def test_profile_department_and_team_scope_across_routes(self):
+        client = self._api_client()
+        self.sync_db.get(User, 104).is_karat_admin = True
+        self.sync_db.commit()
+        root = {"x-test-user": "103"}
+        manager = {"x-test-user": "104"}
+        candidate = {"x-test-user": "101"}
+        departments = "/admin/karat/departments"
+        profile = "/admin/karat/users/101/profile"
+        overview = "/admin/karat/overview"
+        sessions = "/admin/karat/sessions"
+        self.assertEqual((await client.get("/karat/profile")).status_code, 401)
+        self.assertEqual((await client.put(profile, headers=candidate, json={})).status_code, 403)
+        self.assertEqual((await client.get(profile, headers=candidate)).status_code, 403)
+        self.assertEqual((await client.get(overview, headers=manager)).json()["data"]["total_sessions"], 0)
+        self.assertEqual((await client.get(overview, headers=root)).json()["data"]["total_sessions"], 3)
+        for url in (overview, sessions):
+            for invalid in ("spm_filter=0", "spm_filter=other", "department_filter=99999999999"):
+                self.assertEqual((await client.get(f"{url}?{invalid}", headers=manager)).status_code, 422)
+
+        dept = (await client.post(departments, json={"name": "公司A"}, headers=root)).json()["data"]
+        dept_id = dept["id"]
+        await client.put("/karat/profile", headers=manager, json={"real_name": "王经理", "phone": "1234567"})
+        compact = (await client.get("/karat/profile?include_options=false", headers=candidate)).json()["data"]
+        self.assertEqual((compact["spms"], compact["departments"]), ([], []))
+        options = (await client.get("/karat/profile", headers=candidate)).json()["data"]
+        self.assertEqual(options["departments"], [{"name": "公司A", "id": dept_id}])
+        self.assertEqual([s["display_name"] for s in options["spms"]], ["王经理"])
+        self.assertNotIn("email", options["spms"][0])
+        self.assertNotIn("phone", options["spms"][0])
+        saved = await client.put("/karat/profile", headers=candidate, json={
+            "real_name": "小张", "employee_id": "A-01", "department_id": dept_id,
+        })
+        self.assertEqual(saved.json()["data"]["department_name"], "公司A")
+        self.assertEqual((await client.get(profile, headers=manager)).json()["data"]["profile"]["real_name"], "小张")
+        assigned = await client.put(profile, headers=manager, json={"spm_user_id": 104, "phone": "13900000001"})
+        self.assertEqual(assigned.json()["data"]["employee_id"], "A-01")
+        self.assertEqual(assigned.json()["data"]["spm_display_name"], "王经理")
+        self.assertIsNone(self.sync_db.get(User, 101).mobile_phone)
+        self.assertEqual((await client.get(overview, headers=manager)).json()["data"]["total_sessions"], 2)
+        for scope, expected in (("mine", 2), ("all", 3), ("unassigned", 1), (f"104&department_filter={dept_id}", 2)):
+            result = await client.get(f"{sessions}?spm_filter={scope}", headers=manager)
+            self.assertEqual(result.json()["data"]["pagination"]["total"], expected)
+        filters = (await client.get("/admin/karat/filter-options", headers=manager)).json()["data"]
+        self.assertEqual(filters["spms"][0]["subordinate_count"], 1)
+        self.assertEqual(filters["departments"][0]["member_count"], 1)
+        # Self-service and CMS data must never be added to the public share.
+        link = await client.post(f"{sessions}/sess-001/share", headers=manager)
+        shared = await client.get(link.json()["data"]["share_path"])
+        self.assertEqual(shared.json()["code"], 200)
+        for value in ("13900000001", "小张", "王经理", "A-01", "公司A", "alice@company.com"):
+            self.assertNotIn(value, shared.text)
+        for method in ("get", "put"):
+            unrelated = await client.request(method, "/admin/karat/users/105/profile", headers=manager, json={})
+            self.assertEqual(unrelated.json()["code"], 404)
+        dept_url = f"{departments}/{dept_id}"
+        renamed = await client.patch(dept_url, headers=root, json={"name": "公司B"})
+        self.assertEqual(renamed.json()["data"]["name"], "公司B")
+        self.assertEqual((await client.delete(dept_url, headers=root)).json()["code"], 200)
+        after = (await client.get("/karat/profile", headers=candidate)).json()["data"]["profile"]
+        self.assertIsNone(after["department_id"])
+        self.assertEqual(after["spm_user_id"], 104)
 
     async def test_overview_kpis_funnel_redo_lift_and_voc(self):
         ov = await karat_admin_analytics_service.get_overview(self.db, days=30)

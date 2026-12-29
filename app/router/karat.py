@@ -49,9 +49,12 @@ from app.schemas.karat import (
     KaratDailySessionQuota,
     KaratEvaluationReport,
     KaratHistoryItem,
+    KaratProfileOverviewResponse,
     KaratSessionDetail,
     KaratSharedReport,
     KaratShareStatusResponse,
+    KaratUserProfileData,
+    KaratUserProfileUpdatePayload,
     RunCodePayload,
     SaveCodeSnapshotPayload,
     SessionEventPayload,
@@ -72,6 +75,10 @@ from app.services.karat.evaluator import (
     revoke_session_share,
 )
 from app.services.karat.orchestrator import karat_orchestrator_service
+from app.services.karat.profile_service import (
+    get_candidate_profile_overview,
+    upsert_karat_user_profile,
+)
 from app.services.karat.question_generator import background_karat_generate_question_task
 from app.services.karat.sandbox import SandboxUnavailableError, karat_sandbox_service
 from app.services.karat.session_quota import (
@@ -818,4 +825,43 @@ async def get_public_shared_karat_report(
         report = await get_shared_evaluation_report(db, share_token)
         return APIResponse(data=report)
     except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+
+
+@router.get(
+    "/profile",
+    response_model=APIResponse[KaratProfileOverviewResponse],
+    summary="获取本人的 Karat 考生资料，可同时获取部门和直属上级选项",
+)
+async def get_my_karat_profile(
+    request: Request,
+    include_options: bool = True,
+    db: AsyncSession = Depends(get_db),
+):
+    data = await get_candidate_profile_overview(db, request.state.user, include_options=include_options)
+    return APIResponse(data=data)
+
+
+@router.put(
+    "/profile",
+    response_model=APIResponse[KaratUserProfileData],
+    summary="更新本人的 Karat 选填资料，省略字段保留原值，传 null 清空字段",
+)
+async def update_my_karat_profile(
+    payload: KaratUserProfileUpdatePayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await upsert_karat_user_profile(
+            db,
+            request.state.user.id,
+            payload,
+        )
+        return APIResponse(message="考生资料已保存", data=data)
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=400, message=str(exc))
+    except LookupError as exc:
+        await db.rollback()
         return APIResponse(code=404, message=str(exc))

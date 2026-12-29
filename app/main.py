@@ -29,7 +29,7 @@ from fastapi.exceptions import RequestValidationError
 openapi_tags = [
     {
         "name": "Admin",
-        "description": "后台管理接口由超级管理员访问。Karat 管理员还可查看 Karat 洞察并开启公开只读分享。",
+        "description": "Karat 管理员可管理考试洞察、考生档案、分享、开考额度和题库。部门管理及其他后台功能仅限超级管理员。",
     }
 ]
 
@@ -41,7 +41,7 @@ app = FastAPI(
         "SHL Solver 后端接口文档。\n\n"
         "- 全部接口统一挂载在 /api_v1 前缀下。\n"
         "- 需要登录的接口支持两种认证方式：浏览器 Cookie(access_token) 或 Authorization: Bearer <token>。\n"
-        "- /api_v1/admin 下除 Karat 洞察查询与开启分享外，其余接口仅允许超级管理员访问。"
+        "- /api_v1/admin/karat 下的洞察功能向 Karat 管理员和超级管理员开放。部门管理及其他后台功能仅限超级管理员。"
     ),
     openapi_tags=openapi_tags,
     lifespan=lifespan,

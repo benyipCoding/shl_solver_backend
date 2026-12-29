@@ -1,24 +1,28 @@
-"""Superadmin CMS analytics, friction diagnostics, session replay & question bank management for Karat."""
+"""CMS analytics, friction diagnostics, session replay & question bank management for Karat."""
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import math
 from typing import Any, Optional
 
-from sqlalchemy import desc, or_, select
+from sqlalchemy import ColumnElement, desc, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.karat_models import KARAT_DOMAINS
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import (
     KaratCodeSnapshot,
+    KaratDepartment,
     KaratEvaluation,
     KaratPhase,
     KaratQuestionSet,
     KaratSession,
     KaratTranscriptTurn,
+    KaratUserProfile,
 )
 from app.models.user import User
 from app.schemas.admin import PaginationMeta
@@ -46,6 +50,10 @@ from app.services.karat.integrity import (
 from app.services.karat.orchestrator import (
     compute_ai_assist_counts,
     normalize_audit_text,
+)
+from app.services.karat.profile_service import (
+    EnrichedProfileSummary,
+    build_enriched_profile_map,
 )
 
 STALLED_MINUTES = 90
@@ -210,16 +218,77 @@ def _detect_snapshot_ai_assist(
     return False, None, None
 
 
+def _learner_identity(
+    user_id: int, user: User | None, profile: EnrichedProfileSummary | None
+) -> dict[str, Any]:
+    return {
+        "user_id": user_id,
+        "username": user.username if user else f"User#{user_id}",
+        "email": user.email if user else "-",
+        **(asdict(profile) if profile else {}),
+    }
+
+
+def _positive_id(value: str) -> int | None:
+    if len(value) <= 10 and value.isascii() and value.isdigit():
+        parsed = int(value)
+        if 0 < parsed <= 2_147_483_647:
+            return parsed
+    return None
+
+
+def _profile_scope_filters(
+    *,
+    spm_filter: Optional[str],
+    department_filter: Optional[str],
+    current_user_id: Optional[int],
+) -> list[ColumnElement[bool]]:
+    """Apply the same scope to sessions and failed tasks, including users without a profile."""
+    conditions = []
+    spm_key = (spm_filter or "").strip()
+    if spm_key and spm_key != "all":
+        if spm_key == "unassigned":
+            conditions.append(KaratUserProfile.spm_user_id.is_(None))
+        else:
+            spm_id = current_user_id if spm_key == "mine" else _positive_id(spm_key)
+            conditions.append(KaratUserProfile.spm_user_id == spm_id if spm_id else false())
+
+    dept_key = (department_filter or "").strip()
+    if dept_key and dept_key != "all":
+        if dept_key in ("none", "unassigned"):
+            conditions.append(KaratUserProfile.department_id.is_(None))
+        else:
+            department_id = _positive_id(dept_key)
+            conditions.append(
+                KaratUserProfile.department_id == department_id if department_id else false()
+            )
+
+    return conditions
+
+
 class KaratAdminAnalyticsService:
     async def get_overview(
         self,
         db: AsyncSession,
         days: Optional[int] = None,
+        *,
+        spm_filter: Optional[str] = None,
+        department_filter: Optional[str] = None,
+        current_user_id: Optional[int] = None,
     ) -> KaratAdminOverviewResponse:
         now_utc = datetime.now(timezone.utc)
         cutoff = (now_utc - timedelta(days=days)) if days else None
 
+        scope = _profile_scope_filters(
+            spm_filter=spm_filter,
+            department_filter=department_filter,
+            current_user_id=current_user_id,
+        )
         sess_stmt = select(KaratSession).order_by(desc(KaratSession.created_at))
+        if scope:
+            sess_stmt = sess_stmt.outerjoin(
+                KaratUserProfile, KaratUserProfile.user_id == KaratSession.user_id
+            ).where(*scope)
         if cutoff is not None:
             sess_stmt = sess_stmt.where(KaratSession.created_at >= cutoff)
         sessions = list((await db.execute(sess_stmt)).scalars().all())
@@ -233,6 +302,7 @@ class KaratAdminAnalyticsService:
         if user_ids:
             u_rows = (await db.execute(select(User).where(User.id.in_(user_ids)))).scalars().all()
             users_map = {u.id: u for u in u_rows}
+        profiles_map = await build_enriched_profile_map(db, user_ids)
 
         qsets_map: dict[int, KaratQuestionSet] = {}
         if qset_ids:
@@ -290,16 +360,20 @@ class KaratAdminAnalyticsService:
                 elif trig == "ai_assist":
                     ai_code_snaps_by_session[sid] += 1
 
-        # AI Task failure counts
-        task_stmt = select(AITask).where(
+        # A failed generation can precede the user's first session, so scope tasks by owner.
+        task_stmt = select(AITask.task_type, func.count()).where(
             AITask.task_type.in_(["KARAT_EVALUATE", "KARAT_GENERATE_QUESTION"]),
             AITask.status == TaskStatus.FAILED,
         )
+        if scope:
+            task_stmt = task_stmt.outerjoin(
+                KaratUserProfile, KaratUserProfile.user_id == AITask.user_id
+            ).where(*scope)
         if cutoff is not None:
             task_stmt = task_stmt.where(AITask.created_at >= cutoff)
-        failed_tasks = list((await db.execute(task_stmt)).scalars().all())
-        failed_eval_tasks = sum(1 for t in failed_tasks if t.task_type == "KARAT_EVALUATE")
-        failed_gen_tasks = sum(1 for t in failed_tasks if t.task_type == "KARAT_GENERATE_QUESTION")
+        failed_counts = dict((await db.execute(task_stmt.group_by(AITask.task_type))).all())
+        failed_eval_tasks = failed_counts.get("KARAT_EVALUATE", 0)
+        failed_gen_tasks = failed_counts.get("KARAT_GENERATE_QUESTION", 0)
 
         total_sessions = len(sessions)
         unique_users = len(user_ids)
@@ -476,7 +550,9 @@ class KaratAdminAnalyticsService:
                     debrief_adopted += 1
                     debrief_msgs_total += len(chat_msgs)
                     lb["debrief_q"] += len(chat_msgs)
-                    u = users_map.get(s.user_id)
+                    identity = _learner_identity(
+                        s.user_id, users_map.get(s.user_id), profiles_map.get(s.user_id)
+                    )
                     qs = qsets_map.get(s.question_set_id)
                     q_title = (
                         ((qs.blueprint_json or {}).get("title_zh") or qs.title)
@@ -487,7 +563,7 @@ class KaratAdminAnalyticsService:
                         recent_coach_questions.append(
                             KaratRecentCoachQuestionItem(
                                 session_uid=s.session_uid,
-                                username=u.username if u else f"User#{s.user_id}",
+                                **identity,
                                 domain=s.domain,
                                 question_title=q_title,
                                 question=str(m.get("content") or "").strip()[:240],
@@ -573,7 +649,6 @@ class KaratAdminAnalyticsService:
         # Top active learners
         top_learners: list[KaratTopLearnerItem] = []
         for uid, lb in learner_bucket.items():
-            u = users_map.get(uid)
             ordered_scores = sorted(lb["scores"], key=lambda pair: pair[0])
             best_sc = max((p[1] for p in ordered_scores), default=None)
             latest_sc = ordered_scores[-1][1] if ordered_scores else None
@@ -584,9 +659,7 @@ class KaratAdminAnalyticsService:
             )
             top_learners.append(
                 KaratTopLearnerItem(
-                    user_id=uid,
-                    username=u.username if u else f"User#{uid}",
-                    email=u.email if u else "-",
+                    **_learner_identity(uid, users_map.get(uid), profiles_map.get(uid)),
                     total_sessions=len(lb["sessions"]),
                     completed_sessions=lb["completed"],
                     best_score=best_sc,
@@ -690,10 +763,19 @@ class KaratAdminAnalyticsService:
         anomaly_only: bool = False,
         is_redo: Optional[bool] = None,
         days: Optional[int] = None,
+        spm_filter: Optional[str] = None,
+        department_filter: Optional[str] = None,
+        current_user_id: Optional[int] = None,
         sort_by: Optional[str] = None,
         sort_order: str = "desc",
     ) -> KaratAdminSessionListResponse:
         now_utc = datetime.now(timezone.utc)
+        search = (keyword or "").strip()
+        scope = _profile_scope_filters(
+            spm_filter=spm_filter,
+            department_filter=department_filter,
+            current_user_id=current_user_id,
+        )
         stmt = (
             select(KaratSession, User, KaratQuestionSet, KaratEvaluation)
             .outerjoin(User, User.id == KaratSession.user_id)
@@ -701,6 +783,10 @@ class KaratAdminAnalyticsService:
             .outerjoin(KaratEvaluation, KaratEvaluation.session_id == KaratSession.id)
             .order_by(desc(KaratSession.created_at))
         )
+        if scope or search:
+            stmt = stmt.outerjoin(
+                KaratUserProfile, KaratUserProfile.user_id == KaratSession.user_id
+            ).where(*scope)
         if days:
             stmt = stmt.where(KaratSession.created_at >= now_utc - timedelta(days=days))
         if domain:
@@ -717,19 +803,38 @@ class KaratAdminAnalyticsService:
             stmt = stmt.where(KaratSession.parent_session_id.is_not(None))
         elif is_redo is False:
             stmt = stmt.where(KaratSession.parent_session_id.is_(None))
-        if keyword and keyword.strip():
-            kw = f"%{keyword.strip()}%"
-            stmt = stmt.where(
-                or_(
-                    KaratSession.session_uid.ilike(kw),
-                    User.username.ilike(kw),
-                    User.email.ilike(kw),
-                    KaratQuestionSet.title.ilike(kw),
-                )
+        if search:
+            spm_user = aliased(User)
+            spm_profile = aliased(KaratUserProfile)
+            stmt = (
+                stmt.outerjoin(KaratDepartment, KaratDepartment.id == KaratUserProfile.department_id)
+                .outerjoin(spm_user, spm_user.id == KaratUserProfile.spm_user_id)
+                .outerjoin(spm_profile, spm_profile.user_id == KaratUserProfile.spm_user_id)
             )
+            fields = (
+                KaratSession.session_uid,
+                User.username,
+                User.email,
+                KaratUserProfile.real_name,
+                KaratUserProfile.employee_id,
+                KaratUserProfile.phone,
+                KaratDepartment.name,
+                spm_user.username,
+                spm_profile.real_name,
+                spm_profile.employee_id,
+                KaratQuestionSet.title,
+                KaratQuestionSet.blueprint_json["title_zh"].as_string(),
+            )
+            matches = [field.icontains(search, autoescape=True) for field in fields]
+            user_id = _positive_id(search)
+            if user_id is not None:
+                matches.append(KaratSession.user_id == user_id)
+            stmt = stmt.where(or_(*matches))
 
         rows = list((await db.execute(stmt)).all())
         session_ids = [s.id for s, _, _, _ in rows]
+        row_user_ids = {s.user_id for s, _, _, _ in rows}
+        profiles_map = await build_enriched_profile_map(db, row_user_ids)
         eval_task_ids = [s.eval_task_id for s, _, _, _ in rows if s.eval_task_id]
         parent_ids = {s.parent_session_id for s, _, _, _ in rows if s.parent_session_id}
 
@@ -835,6 +940,7 @@ class KaratAdminAnalyticsService:
             item = self._build_session_item(
                 s=s,
                 u=u,
+                profile=profiles_map.get(s.user_id),
                 qs=qs,
                 ev=ev,
                 turn_stat=t_stat,
@@ -980,9 +1086,11 @@ class KaratAdminAnalyticsService:
             ai_assist_count=ai_counts[0],
             ai_assist_code_count=ai_counts[2],
         )
+        detail_prof_map = await build_enriched_profile_map(db, [s.user_id])
         summary_item = self._build_session_item(
             s=s,
             u=u,
+            profile=detail_prof_map.get(s.user_id),
             qs=qs,
             ev=ev,
             turn_stat=turn_stat,
@@ -1299,7 +1407,10 @@ class KaratAdminAnalyticsService:
 
         extractors = {
             "created_at": lambda item: _to_utc(item.created_at),
-            "username": lambda item: (item.username or "").lower(),
+            "username": lambda item: (
+                (item.real_name or item.username or "").lower(),
+                (item.username or "").lower(),
+            ),
             "overall_score": lambda item: item.overall_score,
             "avg_latency_ms": lambda item: item.avg_latency_ms,
             "duration_used_seconds": lambda item: item.duration_used_seconds,
@@ -1329,6 +1440,7 @@ class KaratAdminAnalyticsService:
         *,
         s: KaratSession,
         u: User | None,
+        profile: EnrichedProfileSummary | None = None,
         qs: KaratQuestionSet | None,
         ev: KaratEvaluation | None,
         turn_stat: dict[str, Any] | None,
@@ -1385,9 +1497,7 @@ class KaratAdminAnalyticsService:
 
         return KaratAdminSessionItem(
             session_uid=s.session_uid,
-            user_id=s.user_id,
-            username=u.username if u else f"User#{s.user_id}",
-            email=u.email if u else "-",
+            **_learner_identity(s.user_id, u, profile),
             question_set_id=s.question_set_id,
             question_title=q_title,
             domain=s.domain,

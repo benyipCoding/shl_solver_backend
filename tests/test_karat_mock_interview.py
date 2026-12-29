@@ -18,12 +18,14 @@ from app.core.karat_models import KARAT_DOMAINS
 from app.models.ai_task import AITask, TaskStatus
 from app.models.karat import (
     KaratCodeSnapshot,
+    KaratDepartment,
     KaratEvaluation,
     KaratPhase,
     KaratQuestionSet,
     KaratQuotaResetRequest,
     KaratSession,
     KaratTranscriptTurn,
+    KaratUserProfile,
 )
 from app.models.user import User
 from app.router.karat import (
@@ -317,6 +319,8 @@ class KaratEndToEndFlowTest(unittest.IsolatedAsyncioTestCase):
         self.engine = create_engine("sqlite://")
         for tbl in (
             User.__table__,
+            KaratDepartment.__table__,
+            KaratUserProfile.__table__,
             AITask.__table__,
             KaratQuestionSet.__table__,
             KaratQuotaResetRequest.__table__,
@@ -1057,6 +1061,8 @@ class KaratAdminAutopilotTest(unittest.IsolatedAsyncioTestCase):
         self.engine = create_engine("sqlite://")
         for tbl in (
             User.__table__,
+            KaratDepartment.__table__,
+            KaratUserProfile.__table__,
             AITask.__table__,
             KaratQuestionSet.__table__,
             KaratQuotaResetRequest.__table__,

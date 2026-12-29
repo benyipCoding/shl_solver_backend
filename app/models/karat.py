@@ -14,7 +14,9 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    func,
     text,
+    true,
 )
 from app.models.base import Base
 from app.models.mixins import TimestampMixin
@@ -177,3 +179,44 @@ class KaratEvaluation(Base, TimestampMixin):
     debrief_chat_json = Column(JSON, nullable=True)
     executive_summary = Column(Text, nullable=False)
     evaluator_model = Column(String(100), nullable=False)
+
+
+class KaratDepartment(Base, TimestampMixin):
+    __tablename__ = "karat_departments"
+
+    name = Column(String(120), nullable=False)
+    description = Column(String(255), nullable=True)
+    sort_order = Column(Integer, default=0, server_default="0", nullable=False)
+    is_active = Column(Boolean, default=True, server_default=true(), nullable=False)
+
+    __table_args__ = (Index("ix_karat_departments_name", func.lower(name), unique=True),)
+
+
+class KaratUserProfile(Base, TimestampMixin):
+    __tablename__ = "karat_user_profiles"
+    __table_args__ = (
+        CheckConstraint("spm_user_id <> user_id", name="ck_karat_profile_not_own_spm"),
+    )
+
+    user_id = Column(
+        Integer,
+        ForeignKey("user.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    real_name = Column(String(100), index=True, nullable=True)
+    phone = Column(String(30), index=True, nullable=True)
+    employee_id = Column(String(64), index=True, nullable=True)
+    department_id = Column(
+        Integer,
+        ForeignKey("karat_departments.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    spm_user_id = Column(
+        Integer,
+        ForeignKey("user.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )

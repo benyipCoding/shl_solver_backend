@@ -16,7 +16,10 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from app.clients.db import get_db
 from app.depends.jwt_guard import verify_user
 from app.models.base import Base
-from app.models.karat import KaratQuestionSet, KaratQuotaResetRequest, KaratSession, KaratTranscriptTurn
+from app.models.karat import (
+    KaratDepartment, KaratQuestionSet, KaratQuotaResetRequest, KaratSession,
+    KaratTranscriptTurn, KaratUserProfile,
+)
 from app.models.user import User
 from app.router.admin import router as admin_router
 from app.router.karat import router
@@ -39,6 +42,7 @@ class KaratPostgresQuotaTest(unittest.IsolatedAsyncioTestCase):
             await conn.execute(CreateSchema(schema))
             await conn.run_sync(Base.metadata.create_all, tables=[
                 User.__table__, KaratQuotaResetRequest.__table__,
+                KaratDepartment.__table__, KaratUserProfile.__table__,
                 KaratQuestionSet.__table__, KaratSession.__table__, KaratTranscriptTurn.__table__,
             ])
         self.addAsyncCleanup(cleanup_schema)
@@ -86,6 +90,21 @@ class KaratPostgresQuotaTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((after["used"], after["remaining"]), (5, 0))
         async with self.db() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(KaratSession)), 5)
+
+    async def test_concurrent_candidate_and_manager_profile_creation(self):
+        result = await self.client.post("/karat/sessions", json={"domain": "data", "language": "python"})
+        self.assertEqual(result.json()["code"], 200)
+        admin = {"x-test-user": "20"}
+        path = "/admin/karat/users/10/profile"
+        updates = await asyncio.gather(
+            self.client.put("/karat/profile", json={"real_name": "张三"}),
+            self.client.put(path, headers=admin, json={"employee_id": "S-10"}),
+        )
+        self.assertEqual([response.json()["code"] for response in updates], [200, 200])
+        profile = (await self.client.get(path, headers=admin)).json()["data"]["profile"]
+        self.assertEqual((profile["real_name"], profile["employee_id"]), ("张三", "S-10"))
+        async with self.db() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(KaratUserProfile)), 1)
 
     async def test_concurrent_applications_and_reviews_grant_exactly_one_reset(self):
         apply_path = "/karat/session-quota/reset-requests"
