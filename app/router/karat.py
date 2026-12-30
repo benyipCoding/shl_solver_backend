@@ -83,8 +83,10 @@ from app.services.karat.question_generator import background_karat_generate_ques
 from app.services.karat.sandbox import SandboxUnavailableError, karat_sandbox_service
 from app.services.karat.session_quota import (
     DailySessionLimitReached,
+    KaratExamCreationBanned,
     acknowledge_quota_review,
     get_daily_session_quota,
+    is_user_exam_banned,
     notify_quota_reset_requested,
     request_quota_reset,
 )
@@ -213,6 +215,9 @@ async def apply_for_karat_quota_reset(
     user = request.state.user
     try:
         quota, created = await request_quota_reset(db, user.id)
+    except KaratExamCreationBanned as exc:
+        await db.rollback()
+        return APIResponse(code=403, message=str(exc))
     except ValueError as exc:
         await db.rollback()
         return APIResponse(code=409, message=str(exc))
@@ -256,6 +261,9 @@ async def create_karat_session(
     try:
         detail = await karat_orchestrator_service.create_session(db, user_id, payload)
         return APIResponse(data=detail)
+    except KaratExamCreationBanned as exc:
+        await db.rollback()
+        return APIResponse(code=403, message=str(exc))
     except DailySessionLimitReached as exc:
         await db.rollback()
         return APIResponse(code=429, message=str(exc))
@@ -711,6 +719,12 @@ async def generate_question_set(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
+    user_id = request.state.user.id
+    if await is_user_exam_banned(db, user_id):
+        return APIResponse(
+            code=403,
+            message="您的账号已被暂停创建新的 Karat 模拟考，暂不可使用 AI 定制出题。",
+        )
     # Check the exact runtime(s) before starting generation. SQL runs via Python/SQLite.
     for language in payload.generation_languages:
         try:
@@ -721,7 +735,6 @@ async def generate_question_set(
                 message=f"{language.upper()} 代码沙箱暂不可用，请稍后重试或更换编程语言。",
             )
 
-    user_id = request.state.user.id
     client_ip = getattr(request.state, "real_ip", request.client.host if request.client else "127.0.0.1")
 
     new_task = AITask(

@@ -9,11 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.config import settings
-from app.models.karat import KaratQuotaResetRequest, KaratSession
+from app.models.karat import KaratQuotaResetRequest, KaratSession, KaratUserProfile
 from app.models.user import User
 from app.schemas.karat import KaratDailySessionQuota, KaratResetNotification, KaratResetRequestSummary
 from app.schemas.karat_admin import KaratAdminResetItem, KaratAdminResetList
-from app.services.karat.profile_service import EnrichedProfileSummary, build_enriched_profile_map
+from app.services.karat.profile_service import AdminEnrichedProfileSummary, build_enriched_profile_map
 from app.utils.alert_utils import send_email_alert
 
 
@@ -24,6 +24,18 @@ _LOCK_NAMESPACE = 0x4B415254  # KART, separate from other PostgreSQL advisory lo
 
 class DailySessionLimitReached(ValueError):
     """No new sessions until approval or the next local calendar day."""
+
+
+class KaratExamCreationBanned(PermissionError):
+    """Account is prohibited from creating new Karat sessions; ongoing exams remain unaffected."""
+
+
+async def is_user_exam_banned(db: AsyncSession, user_id: int) -> bool:
+    return bool(
+        await db.scalar(
+            select(KaratUserProfile.is_exam_banned).where(KaratUserProfile.user_id == user_id)
+        )
+    )
 
 
 async def _now_utc(db: AsyncSession) -> datetime:
@@ -84,8 +96,14 @@ async def get_daily_session_quota(
     unread_row = aliased(KaratQuotaResetRequest, requests.where(
         KaratQuotaResetRequest.reviewed_at.is_not(None), KaratQuotaResetRequest.read_at.is_(None),
     ).subquery())
-    used, latest, unread = (await db.execute(
-        select(usage.c.used, latest_row, unread_row).select_from(usage)
+    banned_sub = (
+        select(KaratUserProfile.is_exam_banned)
+        .where(KaratUserProfile.user_id == user_id)
+        .scalar_subquery()
+    )
+    used, is_banned, latest, unread = (await db.execute(
+        select(usage.c.used, func.coalesce(banned_sub, False), latest_row, unread_row)
+        .select_from(usage)
         .outerjoin(latest_row, true()).outerjoin(unread_row, true())
         .execution_options(populate_existing=True)
     )).one()
@@ -104,6 +122,7 @@ async def get_daily_session_quota(
         remaining=max(0, DAILY_SESSION_LIMIT - used),
         resets_at=start + timedelta(days=1),
         timezone=DAY_ZONE.key,
+        is_exam_banned=bool(is_banned),
         latest_request=KaratResetRequestSummary.model_validate(latest, from_attributes=True) if latest else None,
         notification=notification,
     )
@@ -112,6 +131,10 @@ async def get_daily_session_quota(
 async def check_session_creation_quota(db: AsyncSession, user_id: int) -> datetime:
     """Serialize this account's check and insert until the caller commits or rolls back."""
     now = await _lock_account(db, user_id)
+    if await is_user_exam_banned(db, user_id):
+        raise KaratExamCreationBanned(
+            "您的账号已被暂停创建新的 Karat 模拟考，正在进行的考试与历史报告不受影响。如有疑问请联系对接您的 SPM 或管理员。"
+        )
     usage = (await db.execute(_usage_query(user_id, _day_start(now)))).one()
     if usage.used >= DAILY_SESSION_LIMIT:
         raise DailySessionLimitReached(
@@ -149,6 +172,8 @@ async def request_quota_reset(
 ) -> tuple[KaratDailySessionQuota, QuotaResetCreated | None]:
     """Only the transaction that inserts a new request returns a notification event."""
     now = await _lock_account(db, user_id)
+    if await is_user_exam_banned(db, user_id):
+        raise KaratExamCreationBanned("当前账号已暂停创建新考试，无法申请重置开考额度。")
     start = _day_start(now)
     usage = (await db.execute(_usage_query(user_id, start))).one()
     if usage.used < DAILY_SESSION_LIMIT:
@@ -185,6 +210,8 @@ async def review_quota_reset(
     if row.quota_date != now.astimezone(DAY_ZONE).date():
         raise ValueError("该申请已跨日失效，今天的开考额度不受影响。")
     if decision == "approved":
+        if await is_user_exam_banned(db, user_id):
+            raise ValueError("该考生已被禁止创建新考试，请先解除禁考后再重置额度。")
         usage = (await db.execute(_usage_query(user_id, _day_start(now)))).one()
         if usage.used < DAILY_SESSION_LIMIT:
             raise ValueError("该账号仍有开考额度，请刷新后再试。")
@@ -233,10 +260,10 @@ async def list_quota_resets(
         .order_by(req.id.asc() if status == "pending" else req.id.desc())
         .offset((page - 1) * page_size).limit(page_size)
     )).mappings().all()
-    profiles = await build_enriched_profile_map(db, (row["user_id"] for row in rows))
+    profiles = await build_enriched_profile_map(db, (row["user_id"] for row in rows), for_admin=True)
     items: list[KaratAdminResetItem] = []
     for row in rows:
-        profile = profiles.get(row["user_id"]) or EnrichedProfileSummary()
+        profile = profiles.get(row["user_id"]) or AdminEnrichedProfileSummary()
         items.append(
             KaratAdminResetItem(
                 **row,
@@ -244,6 +271,7 @@ async def list_quota_resets(
                 employee_id=profile.employee_id,
                 department_name=profile.department_name,
                 spm_display_name=profile.spm_display_name,
+                is_exam_banned=bool(getattr(profile, "is_exam_banned", False)),
             )
         )
     return KaratAdminResetList(

@@ -15,6 +15,7 @@ from app.models.karat import (
     KaratCodeSnapshot,
     KaratDepartment,
     KaratEvaluation,
+    KaratExamBanLog,
     KaratQuestionSet,
     KaratQuotaResetRequest,
     KaratSession,

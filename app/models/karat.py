@@ -14,6 +14,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    false,
     func,
     text,
     true,
@@ -220,3 +221,41 @@ class KaratUserProfile(Base, TimestampMixin):
         index=True,
         nullable=True,
     )
+    is_exam_banned = Column(
+        Boolean,
+        default=False,
+        server_default=false(),
+        index=True,
+        nullable=False,
+    )
+    exam_ban_reason = Column(String(255), nullable=True)
+    exam_banned_at = Column(DateTime(timezone=True), nullable=True)
+    exam_banned_by_id = Column(
+        Integer,
+        ForeignKey("user.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
+class KaratExamBanLog(Base, TimestampMixin):
+    __tablename__ = "karat_exam_ban_logs"
+    __table_args__ = (
+        CheckConstraint("action IN ('ban', 'unban')", name="ck_karat_exam_ban_action"),
+        Index("ix_karat_exam_ban_logs_target", "target_user_id", "id"),
+        Index("ix_karat_exam_ban_logs_operator", "operator_user_id", "id"),
+    )
+
+    target_user_id = Column(
+        Integer,
+        ForeignKey("user.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    operator_user_id = Column(
+        Integer,
+        ForeignKey("user.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    operator_name_snapshot = Column(String(160), nullable=False)
+    operator_role_snapshot = Column(String(32), nullable=False)
+    action = Column(String(16), nullable=False)
+    reason = Column(String(255), nullable=True)

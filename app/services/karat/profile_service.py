@@ -3,14 +3,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass
-from typing import Iterable
+from datetime import datetime, timezone
+from typing import Iterable, Literal
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models.karat import KaratDepartment, KaratSession, KaratUserProfile
+from app.models.karat import (
+    KaratDepartment,
+    KaratExamBanLog,
+    KaratPhase,
+    KaratSession,
+    KaratUserProfile,
+)
 from app.models.user import User
 from app.schemas.karat import (
     KaratDepartmentOption,
@@ -20,13 +27,21 @@ from app.schemas.karat import (
     KaratUserProfileUpdatePayload,
 )
 from app.schemas.karat_admin import (
+    KaratAdminBannedUserItem,
     KaratAdminDepartmentCreateRequest,
     KaratAdminDepartmentItem,
     KaratAdminDepartmentUpdateRequest,
+    KaratAdminExamBanAuditListResponse,
+    KaratAdminExamBanLogItem,
+    KaratAdminExamBanUpdateRequest,
     KaratAdminFilterOptionsResponse,
     KaratAdminProfileModalResponse,
     KaratAdminSpmFilterOption,
+    KaratAdminUserExamBanDetailResponse,
 )
+
+_EXAM_LOCK_NAMESPACE = 0x4B415254  # KART, shared with session_quota to serialize ban & create_session.
+_TERMINAL_PHASES = (KaratPhase.COMPLETED.value, KaratPhase.ABANDONED.value)
 
 
 @dataclass
@@ -38,6 +53,15 @@ class EnrichedProfileSummary:
     department_name: str | None = None
     spm_user_id: int | None = None
     spm_display_name: str | None = None
+
+
+@dataclass
+class AdminEnrichedProfileSummary(EnrichedProfileSummary):
+    is_exam_banned: bool = False
+    exam_ban_reason: str | None = None
+    exam_banned_at: datetime | None = None
+    exam_banned_by_user_id: int | None = None
+    exam_banned_by_name: str | None = None
 
 
 def _clean_optional_str(value: str | None) -> str | None:
@@ -61,6 +85,8 @@ def _public_spm_username(user_id: int, username: str) -> str:
 async def build_enriched_profile_map(
     db: AsyncSession,
     user_ids: Iterable[int],
+    *,
+    for_admin: bool = False,
 ) -> dict[int, EnrichedProfileSummary]:
     """Resolve candidates, their departments and direct supervisors in one query."""
     ids = set(user_ids)
@@ -68,26 +94,81 @@ async def build_enriched_profile_map(
         return {}
 
     spm = aliased(KaratUserProfile)
+    if not for_admin:
+        rows = await db.execute(
+            select(
+                KaratUserProfile, KaratDepartment.name,
+                User.username, spm.real_name, spm.employee_id,
+            )
+            .select_from(KaratUserProfile)
+            .outerjoin(KaratDepartment, KaratDepartment.id == KaratUserProfile.department_id)
+            .outerjoin(User, User.id == KaratUserProfile.spm_user_id)
+            .outerjoin(spm, spm.user_id == User.id)
+            .where(KaratUserProfile.user_id.in_(ids))
+        )
+        result: dict[int, EnrichedProfileSummary] = {}
+        for profile, department_name, username, spm_name, spm_employee_id in rows:
+            display_name = None
+            if username is not None:
+                display_name = format_person_display_name(
+                    _public_spm_username(profile.spm_user_id, username), spm_name, spm_employee_id,
+                )
+            result[profile.user_id] = EnrichedProfileSummary(
+                real_name=profile.real_name,
+                phone=profile.phone,
+                employee_id=profile.employee_id,
+                department_id=profile.department_id,
+                department_name=department_name,
+                spm_user_id=profile.spm_user_id,
+                spm_display_name=display_name,
+            )
+        return result
+
+    banner_user = aliased(User)
+    banner_profile = aliased(KaratUserProfile)
     rows = await db.execute(
         select(
-            KaratUserProfile, KaratDepartment.name,
-            User.username, spm.real_name, spm.employee_id,
+            KaratUserProfile,
+            KaratDepartment.name,
+            User.username,
+            spm.real_name,
+            spm.employee_id,
+            banner_user.username,
+            banner_profile.real_name,
+            banner_profile.employee_id,
         )
         .select_from(KaratUserProfile)
         .outerjoin(KaratDepartment, KaratDepartment.id == KaratUserProfile.department_id)
         .outerjoin(User, User.id == KaratUserProfile.spm_user_id)
         .outerjoin(spm, spm.user_id == User.id)
+        .outerjoin(banner_user, banner_user.id == KaratUserProfile.exam_banned_by_id)
+        .outerjoin(banner_profile, banner_profile.user_id == banner_user.id)
         .where(KaratUserProfile.user_id.in_(ids))
     )
-
-    result = {}
-    for profile, department_name, username, spm_name, spm_employee_id in rows:
+    admin_result: dict[int, EnrichedProfileSummary] = {}
+    for (
+        profile,
+        department_name,
+        username,
+        spm_name,
+        spm_employee_id,
+        banner_username,
+        banner_real_name,
+        banner_employee_id,
+    ) in rows:
         display_name = None
         if username is not None:
             display_name = format_person_display_name(
                 _public_spm_username(profile.spm_user_id, username), spm_name, spm_employee_id,
             )
-        result[profile.user_id] = EnrichedProfileSummary(
+        banned_by_name = None
+        if profile.is_exam_banned:
+            banned_by_name = (
+                format_person_display_name(banner_username, banner_real_name, banner_employee_id)
+                if banner_username is not None
+                else "管理员"
+            )
+        admin_result[profile.user_id] = AdminEnrichedProfileSummary(
             real_name=profile.real_name,
             phone=profile.phone,
             employee_id=profile.employee_id,
@@ -95,8 +176,13 @@ async def build_enriched_profile_map(
             department_name=department_name,
             spm_user_id=profile.spm_user_id,
             spm_display_name=display_name,
+            is_exam_banned=bool(profile.is_exam_banned),
+            exam_ban_reason=profile.exam_ban_reason if profile.is_exam_banned else None,
+            exam_banned_at=profile.exam_banned_at if profile.is_exam_banned else None,
+            exam_banned_by_user_id=profile.exam_banned_by_id if profile.is_exam_banned else None,
+            exam_banned_by_name=banned_by_name,
         )
-    return result
+    return admin_result
 
 
 async def _build_user_profile_data(db: AsyncSession, user: User) -> KaratUserProfileData:
@@ -367,10 +453,282 @@ async def get_admin_filter_options(
     spms.sort(key=lambda x: (
         -x.subordinate_count, not x.real_name, x.display_name.lower(), x.user_id,
     ))
+    banned_count = await db.scalar(
+        select(func.count(KaratUserProfile.id)).where(KaratUserProfile.is_exam_banned.is_(True))
+    )
     return KaratAdminFilterOptionsResponse(
         current_admin=await _build_user_profile_data(db, current_user),
         spms=spms,
         departments=await list_departments(db),
+        banned_users_count=int(banned_count or 0),
+    )
+
+
+async def _lock_exam_account(db: AsyncSession, user_id: int) -> datetime:
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(select(func.pg_advisory_xact_lock(_EXAM_LOCK_NAMESPACE, user_id)))
+        return (await db.execute(select(func.clock_timestamp()))).scalar_one().astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+async def _session_counts_map(
+    db: AsyncSession, user_ids: Iterable[int],
+) -> dict[int, tuple[int, int]]:
+    ids = set(user_ids)
+    if not ids:
+        return {}
+    rows = await db.execute(
+        select(
+            KaratSession.user_id,
+            func.count(KaratSession.id),
+            func.count(KaratSession.id).filter(KaratSession.phase.not_in(_TERMINAL_PHASES)),
+        )
+        .where(KaratSession.user_id.in_(ids))
+        .group_by(KaratSession.user_id)
+    )
+    return {uid: (int(total or 0), int(active or 0)) for uid, total, active in rows}
+
+
+def _build_banned_user_item(
+    user_id: int,
+    user: User | None,
+    profile: AdminEnrichedProfileSummary | None,
+    counts: tuple[int, int],
+) -> KaratAdminBannedUserItem:
+    summary = profile or AdminEnrichedProfileSummary()
+    return KaratAdminBannedUserItem(
+        user_id=user_id,
+        username=user.username if user else f"User#{user_id}",
+        email=user.email if user else "-",
+        **asdict(summary),
+        total_sessions=counts[0],
+        active_sessions=counts[1],
+    )
+
+
+async def _enrich_ban_log_items(
+    db: AsyncSession, log_rows: list[KaratExamBanLog],
+) -> list[KaratAdminExamBanLogItem]:
+    if not log_rows:
+        return []
+    target_ids = {row.target_user_id for row in log_rows}
+    operator_ids = {row.operator_user_id for row in log_rows if row.operator_user_id is not None}
+    all_user_ids = target_ids | operator_ids
+    users = {
+        u.id: u
+        for u in (await db.execute(select(User).where(User.id.in_(all_user_ids)))).scalars().all()
+    }
+    profiles = await build_enriched_profile_map(db, all_user_ids, for_admin=True)
+
+    items: list[KaratAdminExamBanLogItem] = []
+    for row in log_rows:
+        t_user = users.get(row.target_user_id)
+        t_prof = profiles.get(row.target_user_id) or AdminEnrichedProfileSummary()
+        op_display = row.operator_name_snapshot
+        if row.operator_user_id is not None and row.operator_user_id in users:
+            op_user = users[row.operator_user_id]
+            op_prof = profiles.get(row.operator_user_id)
+            op_display = format_person_display_name(
+                op_user.username,
+                op_prof.real_name if op_prof else None,
+                op_prof.employee_id if op_prof else None,
+            )
+        op_role: Literal["superuser", "karat_admin"] = (
+            "superuser" if row.operator_role_snapshot == "superuser" else "karat_admin"
+        )
+        items.append(
+            KaratAdminExamBanLogItem(
+                id=row.id,
+                target_user_id=row.target_user_id,
+                target_username=t_user.username if t_user else f"User#{row.target_user_id}",
+                target_email=t_user.email if t_user else "-",
+                target_real_name=t_prof.real_name,
+                target_phone=t_prof.phone,
+                target_employee_id=t_prof.employee_id,
+                target_department_name=t_prof.department_name,
+                target_spm_display_name=t_prof.spm_display_name,
+                operator_user_id=row.operator_user_id,
+                operator_display_name=op_display,
+                operator_role=op_role,
+                action="ban" if row.action == "ban" else "unban",
+                reason=row.reason,
+                created_at=row.created_at,
+            )
+        )
+    return items
+
+
+async def get_user_exam_ban_detail(
+    db: AsyncSession,
+    target_user_id: int,
+    *,
+    actor: User,
+) -> KaratAdminUserExamBanDetailResponse:
+    target = await _profile_user(db, target_user_id, actor.id)
+    profiles = await build_enriched_profile_map(db, [target_user_id], for_admin=True)
+    counts = await _session_counts_map(db, [target_user_id])
+    prof = profiles.get(target_user_id)
+    admin_prof = prof if isinstance(prof, AdminEnrichedProfileSummary) else None
+    log_rows = list(
+        (
+            await db.execute(
+                select(KaratExamBanLog)
+                .where(KaratExamBanLog.target_user_id == target_user_id)
+                .order_by(desc(KaratExamBanLog.id))
+                .limit(50)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return KaratAdminUserExamBanDetailResponse(
+        candidate=_build_banned_user_item(
+            target_user_id, target, admin_prof, counts.get(target_user_id, (0, 0)),
+        ),
+        logs=await _enrich_ban_log_items(db, log_rows),
+    )
+
+
+async def set_user_exam_ban(
+    db: AsyncSession,
+    target_user_id: int,
+    payload: KaratAdminExamBanUpdateRequest,
+    *,
+    actor: User,
+) -> KaratAdminUserExamBanDetailResponse:
+    if target_user_id == actor.id:
+        raise ValueError("不能禁止或修改自己的开考权限")
+    now = await _lock_exam_account(db, target_user_id)
+    target = await _profile_user(db, target_user_id, actor.id, for_update=True)
+    if target.is_superuser:
+        raise PermissionError("不能禁止超级管理员创建考试")
+    if getattr(target, "is_karat_admin", False) and not actor.is_superuser:
+        raise PermissionError("仅超级管理员可修改其他 Karat 管理员的开考限制")
+
+    existing = (
+        await db.execute(select(KaratUserProfile).where(KaratUserProfile.user_id == target_user_id))
+    ).scalar_one_or_none()
+    actor_profile = (
+        await db.execute(select(KaratUserProfile).where(KaratUserProfile.user_id == actor.id))
+    ).scalar_one_or_none()
+    op_name = format_person_display_name(
+        actor.username,
+        getattr(actor_profile, "real_name", None),
+        getattr(actor_profile, "employee_id", None),
+    )
+    op_role = "superuser" if actor.is_superuser else "karat_admin"
+    reason = _clean_optional_str(payload.reason)
+    was_banned = bool(existing and existing.is_exam_banned)
+    prev_reason = getattr(existing, "exam_ban_reason", None) if was_banned else None
+
+    if payload.banned:
+        if existing is None:
+            existing = KaratUserProfile(user_id=target_user_id)
+            db.add(existing)
+        if not was_banned or reason != prev_reason:
+            existing.is_exam_banned = True
+            existing.exam_ban_reason = reason
+            existing.exam_banned_at = now
+            existing.exam_banned_by_id = actor.id
+            db.add(
+                KaratExamBanLog(
+                    target_user_id=target_user_id,
+                    operator_user_id=actor.id,
+                    operator_name_snapshot=op_name,
+                    operator_role_snapshot=op_role,
+                    action="ban",
+                    reason=reason,
+                    created_at=now,
+                )
+            )
+    elif was_banned and existing is not None:
+        existing.is_exam_banned = False
+        existing.exam_ban_reason = None
+        existing.exam_banned_at = None
+        existing.exam_banned_by_id = None
+        db.add(
+            KaratExamBanLog(
+                target_user_id=target_user_id,
+                operator_user_id=actor.id,
+                operator_name_snapshot=op_name,
+                operator_role_snapshot=op_role,
+                action="unban",
+                reason=reason,
+                created_at=now,
+            )
+        )
+
+    await db.flush()
+    detail = await get_user_exam_ban_detail(db, target_user_id, actor=actor)
+    await db.commit()
+    return detail
+
+
+async def list_exam_ban_audit(
+    db: AsyncSession,
+    *,
+    view: Literal["banned", "logs"] = "banned",
+    page: int = 1,
+    page_size: int = 20,
+) -> KaratAdminExamBanAuditListResponse:
+    banned_count = int(
+        await db.scalar(
+            select(func.count(KaratUserProfile.id)).where(KaratUserProfile.is_exam_banned.is_(True))
+        )
+        or 0
+    )
+    if view == "banned":
+        rows = list(
+            (
+                await db.execute(
+                    select(KaratUserProfile.user_id, User)
+                    .join(User, User.id == KaratUserProfile.user_id)
+                    .where(KaratUserProfile.is_exam_banned.is_(True))
+                    .order_by(desc(KaratUserProfile.exam_banned_at), desc(KaratUserProfile.id))
+                    .offset((page - 1) * page_size)
+                    .limit(page_size)
+                )
+            ).all()
+        )
+        uids = [uid for uid, _ in rows]
+        profiles = await build_enriched_profile_map(db, uids, for_admin=True)
+        counts = await _session_counts_map(db, uids)
+        banned_users = [
+            _build_banned_user_item(
+                uid,
+                user,
+                profiles.get(uid) if isinstance(profiles.get(uid), AdminEnrichedProfileSummary) else None,
+                counts.get(uid, (0, 0)),
+            )
+            for uid, user in rows
+        ]
+        return KaratAdminExamBanAuditListResponse(
+            banned_count=banned_count,
+            banned_users=banned_users,
+            total=banned_count,
+            page=page,
+            page_size=page_size,
+        )
+
+    total_logs = int(await db.scalar(select(func.count(KaratExamBanLog.id))) or 0)
+    log_rows = list(
+        (
+            await db.execute(
+                select(KaratExamBanLog)
+                .order_by(desc(KaratExamBanLog.id))
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return KaratAdminExamBanAuditListResponse(
+        banned_count=banned_count,
+        logs=await _enrich_ban_log_items(db, log_rows),
+        total=total_logs,
+        page=page,
+        page_size=page_size,
     )
 
 

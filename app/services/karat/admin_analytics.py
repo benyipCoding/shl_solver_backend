@@ -302,7 +302,7 @@ class KaratAdminAnalyticsService:
         if user_ids:
             u_rows = (await db.execute(select(User).where(User.id.in_(user_ids)))).scalars().all()
             users_map = {u.id: u for u in u_rows}
-        profiles_map = await build_enriched_profile_map(db, user_ids)
+        profiles_map = await build_enriched_profile_map(db, user_ids, for_admin=True)
 
         qsets_map: dict[int, KaratQuestionSet] = {}
         if qset_ids:
@@ -761,6 +761,7 @@ class KaratAdminAnalyticsService:
         phase: Optional[str] = None,
         recommendation: Optional[str] = None,
         anomaly_only: bool = False,
+        banned_only: bool = False,
         is_redo: Optional[bool] = None,
         days: Optional[int] = None,
         spm_filter: Optional[str] = None,
@@ -783,10 +784,12 @@ class KaratAdminAnalyticsService:
             .outerjoin(KaratEvaluation, KaratEvaluation.session_id == KaratSession.id)
             .order_by(desc(KaratSession.created_at))
         )
-        if scope or search:
+        if scope or search or banned_only:
             stmt = stmt.outerjoin(
                 KaratUserProfile, KaratUserProfile.user_id == KaratSession.user_id
             ).where(*scope)
+        if banned_only:
+            stmt = stmt.where(KaratUserProfile.is_exam_banned.is_(True))
         if days:
             stmt = stmt.where(KaratSession.created_at >= now_utc - timedelta(days=days))
         if domain:
@@ -834,7 +837,7 @@ class KaratAdminAnalyticsService:
         rows = list((await db.execute(stmt)).all())
         session_ids = [s.id for s, _, _, _ in rows]
         row_user_ids = {s.user_id for s, _, _, _ in rows}
-        profiles_map = await build_enriched_profile_map(db, row_user_ids)
+        profiles_map = await build_enriched_profile_map(db, row_user_ids, for_admin=True)
         eval_task_ids = [s.eval_task_id for s, _, _, _ in rows if s.eval_task_id]
         parent_ids = {s.parent_session_id for s, _, _, _ in rows if s.parent_session_id}
 
@@ -1086,7 +1089,7 @@ class KaratAdminAnalyticsService:
             ai_assist_count=ai_counts[0],
             ai_assist_code_count=ai_counts[2],
         )
-        detail_prof_map = await build_enriched_profile_map(db, [s.user_id])
+        detail_prof_map = await build_enriched_profile_map(db, [s.user_id], for_admin=True)
         summary_item = self._build_session_item(
             s=s,
             u=u,

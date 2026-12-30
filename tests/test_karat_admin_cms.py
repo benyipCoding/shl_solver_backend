@@ -17,6 +17,7 @@ from app.models.karat import (
     KaratCodeSnapshot,
     KaratDepartment,
     KaratEvaluation,
+    KaratExamBanLog,
     KaratPhase,
     KaratQuestionSet,
     KaratQuotaResetRequest,
@@ -82,6 +83,9 @@ class KaratAdminRouteTest(unittest.TestCase):
             ("GET", "/admin/karat/filter-options"),
             ("GET", "/admin/karat/users/{target_user_id}/profile"),
             ("PUT", "/admin/karat/users/{target_user_id}/profile"),
+            ("GET", "/admin/karat/exam-bans"),
+            ("GET", "/admin/karat/users/{target_user_id}/exam-ban"),
+            ("PUT", "/admin/karat/users/{target_user_id}/exam-ban"),
         }
         for route in admin.router.routes:
             for method in route.methods:
@@ -97,6 +101,7 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
             User.__table__,
             KaratDepartment.__table__,
             KaratUserProfile.__table__,
+            KaratExamBanLog.__table__,
             KaratQuotaResetRequest.__table__,
             AITask.__table__,
             KaratQuestionSet.__table__,
@@ -503,6 +508,172 @@ class KaratAdminCmsAnalyticsTest(unittest.IsolatedAsyncioTestCase):
         after = (await client.get("/karat/profile", headers=candidate)).json()["data"]["profile"]
         self.assertIsNone(after["department_id"])
         self.assertEqual(after["spm_user_id"], 104)
+
+    async def test_exam_ban_blocks_new_sessions_preserves_ongoing_and_records_audit_trail(self):
+        client = self._api_client()
+        self.sync_db.get(User, 104).is_karat_admin = True
+        self.sync_db.add(
+            User(
+                id=106,
+                username="peer_spm",
+                email="peer@company.com",
+                password="x",
+                is_active=True,
+                is_karat_admin=True,
+            )
+        )
+        self.sync_db.commit()
+
+        root = {"x-test-user": "103"}
+        manager = {"x-test-user": "104"}
+        candidate1 = {"x-test-user": "101"}
+        candidate2 = {"x-test-user": "102"}  # Has ongoing session sess-003 (CODING_P1)
+        staff_only = {"x-test-user": "105"}  # Non-Karat user
+
+        await client.put(
+            "/karat/profile",
+            headers=manager,
+            json={"real_name": "王经理", "employee_id": "M-104", "phone": "13800000104"},
+        )
+        await client.put(
+            "/karat/profile",
+            headers=candidate2,
+            json={"real_name": "乱填外部号", "phone": "123456"},
+        )
+
+        ban_url = "/admin/karat/users/102/exam-ban"
+        audit_url = "/admin/karat/exam-bans"
+
+        # Non-admins (candidates & non-Karat staff) cannot view or modify exam bans.
+        for hdr in (candidate1, candidate2, staff_only):
+            self.assertEqual((await client.get(audit_url, headers=hdr)).status_code, 403)
+            self.assertEqual((await client.get(ban_url, headers=hdr)).status_code, 403)
+            self.assertEqual(
+                (await client.put(ban_url, headers=hdr, json={"banned": True})).status_code,
+                403,
+            )
+
+        # Guardrails: cannot ban self, superuser, peer Karat admin, or non-Karat site user.
+        self.assertEqual(
+            (await client.put("/admin/karat/users/104/exam-ban", headers=manager, json={"banned": True})).json()["code"],
+            400,
+        )
+        self.assertEqual(
+            (await client.put("/admin/karat/users/103/exam-ban", headers=manager, json={"banned": True})).json()["code"],
+            404,  # User 103 has no Karat footprint yet
+        )
+        self.assertEqual(
+            (await client.put("/admin/karat/users/106/exam-ban", headers=manager, json={"banned": True})).json()["code"],
+            403,
+        )
+        self.assertEqual(
+            (await client.put("/admin/karat/users/105/exam-ban", headers=manager, json={"banned": True})).json()["code"],
+            404,
+        )
+
+        # Karat admin bans candidate 102 with an audit reason.
+        banned_res = (
+            await client.put(
+                ban_url,
+                headers=manager,
+                json={"banned": True, "reason": "  姓名与手机号无法核实  "},
+            )
+        ).json()
+        self.assertEqual(banned_res["code"], 200)
+        cand_info = banned_res["data"]["candidate"]
+        self.assertTrue(cand_info["is_exam_banned"])
+        self.assertEqual(cand_info["exam_ban_reason"], "姓名与手机号无法核实")
+        self.assertEqual(cand_info["exam_banned_by_user_id"], 104)
+        self.assertEqual(cand_info["exam_banned_by_name"], "王经理 (M-104)")
+        self.assertEqual(cand_info["active_sessions"], 1)
+        self.assertEqual(len(banned_res["data"]["logs"]), 1)
+        self.assertEqual(banned_res["data"]["logs"][0]["action"], "ban")
+        self.assertEqual(banned_res["data"]["logs"][0]["operator_role"], "karat_admin")
+
+        # Filter options & sessions list reflect the ban to admins.
+        f_opts = (await client.get("/admin/karat/filter-options", headers=manager)).json()["data"]
+        self.assertEqual(f_opts["banned_users_count"], 1)
+        banned_sessions = (
+            await client.get("/admin/karat/sessions?spm_filter=all&banned_only=true", headers=manager)
+        ).json()["data"]
+        self.assertEqual([it["user_id"] for it in banned_sessions["items"]], [102])
+        self.assertTrue(banned_sessions["items"][0]["is_exam_banned"])
+        self.assertEqual(banned_sessions["items"][0]["exam_banned_by_name"], "王经理 (M-104)")
+
+        # Candidate quota endpoint reports is_exam_banned=True, while candidate profile never leaks operator/reason.
+        cand_quota = (await client.get("/karat/session-quota", headers=candidate2)).json()["data"]
+        self.assertTrue(cand_quota["is_exam_banned"])
+        cand_profile_obj = (
+            await client.get("/karat/profile", headers=candidate2)
+        ).json()["data"]["profile"]
+        for leaked in ("王经理", "M-104", "姓名与手机号无法核实", "exam_banned_by"):
+            self.assertNotIn(leaked, str(cand_profile_obj))
+
+        # New session creation, Redo, quota reset application, and custom question generation are blocked (403).
+        create_denied = (
+            await client.post(
+                "/karat/sessions",
+                headers=candidate2,
+                json={"domain": "backend", "language": "python"},
+            )
+        ).json()
+        self.assertEqual(create_denied["code"], 403)
+        self.assertIn("正在进行的考试", create_denied["message"])
+
+        reset_denied = (
+            await client.post("/karat/session-quota/reset-requests", headers=candidate2)
+        ).json()
+        self.assertEqual(reset_denied["code"], 403)
+
+        # ONGOING session sess-003 is completely unaffected!
+        ongoing = (await client.get("/karat/sessions/sess-003", headers=candidate2)).json()
+        self.assertEqual(ongoing["code"], 200)
+        self.assertEqual(ongoing["data"]["phase"], KaratPhase.CODING_P1.value)
+        snap_ok = (
+            await client.post(
+                "/karat/sessions/sess-003/snapshot",
+                headers=candidate2,
+                json={"part_number": 1, "language": "sql", "code": "SELECT 1;", "elapsed_seconds": 45},
+            )
+        ).json()
+        self.assertEqual(snap_ok["code"], 200)
+        hist_ok = (await client.get("/karat/history", headers=candidate2)).json()
+        self.assertEqual(hist_ok["code"], 200)
+        self.assertEqual(len(hist_ok["data"]), 1)
+
+        # Superuser unbans candidate 102 with an audit note -> candidate can create a new session again!
+        unbanned_res = (
+            await client.put(
+                ban_url,
+                headers=root,
+                json={"banned": False, "reason": "已确认为招聘受邀新人"},
+            )
+        ).json()
+        self.assertEqual(unbanned_res["code"], 200)
+        self.assertFalse(unbanned_res["data"]["candidate"]["is_exam_banned"])
+
+        create_allowed = (
+            await client.post(
+                "/karat/sessions",
+                headers=candidate2,
+                json={"domain": "backend", "language": "python"},
+            )
+        ).json()
+        self.assertEqual(create_allowed["code"], 200)
+
+        # Global audit log preserves full chronological history across both admins.
+        global_logs = (
+            await client.get(f"{audit_url}?view=logs", headers=manager)
+        ).json()["data"]
+        self.assertEqual(global_logs["banned_count"], 0)
+        self.assertEqual(global_logs["total"], 2)
+        self.assertEqual(
+            [(it["action"], it["operator_role"], it["reason"]) for it in global_logs["logs"]],
+            [
+                ("unban", "superuser", "已确认为招聘受邀新人"),
+                ("ban", "karat_admin", "姓名与手机号无法核实"),
+            ],
+        )
 
     async def test_overview_kpis_funnel_redo_lift_and_voc(self):
         ov = await karat_admin_analytics_service.get_overview(self.db, days=30)

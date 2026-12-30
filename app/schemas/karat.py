@@ -106,6 +106,7 @@ class KaratDailySessionQuota(BaseModel):
     remaining: int
     resets_at: datetime
     timezone: str
+    is_exam_banned: bool = False
     latest_request: KaratResetRequestSummary | None = None
     notification: KaratResetNotification | None = None
 

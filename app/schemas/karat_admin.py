@@ -50,6 +50,11 @@ class KaratAdminLearnerIdentity(BaseModel):
     department_name: Optional[str] = None
     spm_user_id: Optional[int] = None
     spm_display_name: Optional[str] = None
+    is_exam_banned: bool = False
+    exam_ban_reason: Optional[str] = None
+    exam_banned_at: Optional[datetime] = None
+    exam_banned_by_user_id: Optional[int] = None
+    exam_banned_by_name: Optional[str] = None
 
 
 class KaratTopLearnerItem(KaratAdminLearnerIdentity):
@@ -253,6 +258,7 @@ class KaratAdminResetItem(BaseModel):
     employee_id: Optional[str] = None
     department_name: Optional[str] = None
     spm_display_name: Optional[str] = None
+    is_exam_banned: bool = False
     quota_date: date
     sessions_today: int
     status: Literal["pending", "approved", "rejected", "expired"]
@@ -377,9 +383,52 @@ class KaratAdminFilterOptionsResponse(BaseModel):
     current_admin: KaratUserProfileData
     spms: list[KaratAdminSpmFilterOption] = Field(default_factory=list)
     departments: list[KaratAdminDepartmentItem] = Field(default_factory=list)
+    banned_users_count: int = 0
 
 
 class KaratAdminProfileModalResponse(BaseModel):
     profile: KaratUserProfileData
     departments: list[KaratAdminDepartmentItem] = Field(default_factory=list)
     spms: list[KaratSpmOption] = Field(default_factory=list)
+
+
+class KaratAdminExamBanUpdateRequest(BaseModel):
+    banned: bool
+    reason: Optional[str] = Field(None, max_length=255)
+
+
+class KaratAdminExamBanLogItem(BaseModel):
+    id: int
+    target_user_id: int
+    target_username: str
+    target_email: str
+    target_real_name: Optional[str] = None
+    target_phone: Optional[str] = None
+    target_employee_id: Optional[str] = None
+    target_department_name: Optional[str] = None
+    target_spm_display_name: Optional[str] = None
+    operator_user_id: Optional[int] = None
+    operator_display_name: str
+    operator_role: Literal["superuser", "karat_admin"]
+    action: Literal["ban", "unban"]
+    reason: Optional[str] = None
+    created_at: datetime
+
+
+class KaratAdminBannedUserItem(KaratAdminLearnerIdentity):
+    total_sessions: int = 0
+    active_sessions: int = 0
+
+
+class KaratAdminUserExamBanDetailResponse(BaseModel):
+    candidate: KaratAdminBannedUserItem
+    logs: list[KaratAdminExamBanLogItem] = Field(default_factory=list)
+
+
+class KaratAdminExamBanAuditListResponse(BaseModel):
+    banned_count: int = 0
+    banned_users: list[KaratAdminBannedUserItem] = Field(default_factory=list)
+    logs: list[KaratAdminExamBanLogItem] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20

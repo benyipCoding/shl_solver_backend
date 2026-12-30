@@ -36,6 +36,8 @@ from app.schemas.karat_admin import (
     KaratAdminDepartmentCreateRequest,
     KaratAdminDepartmentItem,
     KaratAdminDepartmentUpdateRequest,
+    KaratAdminExamBanAuditListResponse,
+    KaratAdminExamBanUpdateRequest,
     KaratAdminFilterOptionsResponse,
     KaratAdminOverviewResponse,
     KaratAdminProfileModalResponse,
@@ -43,6 +45,7 @@ from app.schemas.karat_admin import (
     KaratAdminQuestionSetUpdateRequest,
     KaratAdminResetDecision,
     KaratAdminResetList,
+    KaratAdminUserExamBanDetailResponse,
     KaratMaintenanceRequest,
     KaratMaintenanceResponse,
     KaratAdminSessionDetailResponse,
@@ -56,7 +59,10 @@ from app.services.karat.profile_service import (
     delete_department,
     get_admin_filter_options,
     get_admin_profile_modal_data,
+    get_user_exam_ban_detail,
     list_departments,
+    list_exam_ban_audit,
+    set_user_exam_ban,
     update_department,
     upsert_karat_user_profile,
 )
@@ -467,6 +473,7 @@ async def list_admin_karat_sessions(
     phase: Optional[str] = Query(None),
     recommendation: Optional[str] = Query(None),
     anomaly_only: bool = Query(False),
+    banned_only: bool = Query(False),
     is_redo: Optional[bool] = Query(None),
     days: Optional[int] = Query(None, ge=1, le=365),
     spm_filter: SpmFilter | None = Query(None),
@@ -499,6 +506,7 @@ async def list_admin_karat_sessions(
         phase=phase,
         recommendation=recommendation,
         anomaly_only=anomaly_only,
+        banned_only=banned_only,
         is_redo=is_redo,
         days=days,
         spm_filter=_karat_spm_scope(current_user, spm_filter),
@@ -727,6 +735,64 @@ async def update_admin_karat_user_profile(
     except ValueError as exc:
         await db.rollback()
         return APIResponse(code=400, message=str(exc))
+    except LookupError as exc:
+        await db.rollback()
+        return APIResponse(code=404, message=str(exc))
+
+
+@karat_insights_router.get(
+    "/karat/exam-bans",
+    response_model=APIResponse[KaratAdminExamBanAuditListResponse],
+    summary="查询 Karat 当前禁考考生名单或禁考/解禁操作审计流水",
+)
+async def list_admin_karat_exam_bans(
+    view: Literal["banned", "logs"] = Query("banned"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await list_exam_ban_audit(db, view=view, page=page, page_size=page_size)
+    return APIResponse(data=data)
+
+
+@karat_insights_router.get(
+    "/karat/users/{target_user_id}/exam-ban",
+    response_model=APIResponse[KaratAdminUserExamBanDetailResponse],
+    summary="获取指定考生的禁考状态及该考生的全部禁考/解禁操作审计记录",
+)
+async def get_admin_karat_user_exam_ban(
+    target_user_id: KaratPathId,
+    current_user: User = Depends(verify_karat_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await get_user_exam_ban_detail(db, target_user_id, actor=current_user)
+        return APIResponse(data=data)
+    except LookupError as exc:
+        return APIResponse(code=404, message=str(exc))
+
+
+@karat_insights_router.put(
+    "/karat/users/{target_user_id}/exam-ban",
+    response_model=APIResponse[KaratAdminUserExamBanDetailResponse],
+    summary="禁止或恢复指定考生创建新的 Karat 模拟考（不影响进行中的考试，记录操作人审计日志）",
+)
+async def update_admin_karat_user_exam_ban(
+    target_user_id: KaratPathId,
+    payload: KaratAdminExamBanUpdateRequest,
+    current_user: User = Depends(verify_karat_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        data = await set_user_exam_ban(db, target_user_id, payload, actor=current_user)
+        message = "已禁止该考生创建新考试" if payload.banned else "已恢复该考生的开考权限"
+        return APIResponse(message=message, data=data)
+    except ValueError as exc:
+        await db.rollback()
+        return APIResponse(code=400, message=str(exc))
+    except PermissionError as exc:
+        await db.rollback()
+        return APIResponse(code=403, message=str(exc))
     except LookupError as exc:
         await db.rollback()
         return APIResponse(code=404, message=str(exc))
